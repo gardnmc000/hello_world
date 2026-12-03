@@ -43,7 +43,7 @@ static const setting_def_t s_defs[] = {
     {"min_noise_floor",      SET_FLOAT, F(min_noise_floor),      BW_MIN_NOISE_FLOOR,          10000, 2000000},
     {"sample_interval_ms",   SET_U32,   F(sample_interval_ms),   BW_SAMPLE_INTERVAL,            200,   60000},
     {"record_holdoff_s",     SET_U32,   F(record_holdoff_s),     BW_RECORD_INTERVAL / 1000,       0,     600},
-    {"clip_length_s",        SET_U32,   F(clip_length_s),        BW_DEFAULT_CLIP_LENGTH,          1,      10},
+    {"clip_length_s",        SET_U32,   F(clip_length_s),        BW_DEFAULT_CLIP_LENGTH,          1,      BW_MAX_CLIP_LENGTH},
     {"active_start_hour",    SET_U32,   F(active_start_hour),    BW_ACTIVE_START_HOUR,            0,      23},
     {"active_end_hour",      SET_U32,   F(active_end_hour),      BW_ACTIVE_END_HOUR,              1,      24},
     {"reporting_interval_s", SET_U32,   F(reporting_interval_s), BW_REPORTING_INTERVAL_MS / 1000, 60,  86400},

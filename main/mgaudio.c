@@ -13,6 +13,8 @@
 #include "base.h"
 #include "bw_settings.h"
 #include "driver/i2s_pdm.h"
+#include "esp_heap_caps.h"
+#include <string.h>
 
 
 #if MIC_IS_PDM
@@ -70,8 +72,42 @@ static i2s_std_config_t config = {
 
 static const char *TAG = "AUDIO";
 int32_t i2s_buff[SAMPLE_BUFFER_SIZE];
-uint16_t * p_out_buff;
 uint8_t right_shift = 10;
+
+/*  A clip starts with the blocks the detector scored, then carries on from the next sample.
+ *  The burst blocks are read straight into s_burst_blocks; s_burst_count says how many of
+ *  them the next clip may use (0 when the burst was not one continuous stretch of audio).  */
+static int32_t *s_burst_blocks = NULL;          /*  HIST_DEPTH blocks, in PSRAM  */
+static int s_burst_count = 0;
+static uint32_t s_burst_overflow_mark = 0;      /*  s_overflows when the burst began  */
+
+/*  The 16-bit clip, allocated once at the longest clip_length_s so that no allocation
+ *  sits between the trigger and the first fresh block.                                    */
+static uint16_t *s_clip_buff = NULL;
+#define CLIP_MAX_BLOCKS ((size_t) (1 + (BW_MAX_CLIP_LENGTH * (float) CONFIG_EXAMPLE_SAMPLE_RATE / SAMPLE_BUFFER_SIZE)) + 1)
+
+/*  DMA buffers the driver dropped because they were not read in time.  Counting runs all the
+ *  time; idling between bursts overflows by design, so only the change across a clip matters.  */
+static volatile uint32_t s_overflows = 0;
+
+static IRAM_ATTR bool on_recv_overflow(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx) {
+    (void) handle;
+    (void) event;
+    (void) user_ctx;
+    s_overflows++;
+    return false;
+}
+
+/*  @brief  Allocates the burst and clip buffers once.  False if PSRAM is short  */
+static bool audio_buffers_ready(void) {
+    if (s_burst_blocks == NULL) {
+        s_burst_blocks = heap_caps_malloc(HIST_DEPTH * SAMPLE_BUFFER_SIZE * sizeof(int32_t), MALLOC_CAP_SPIRAM);
+    }
+    if (s_clip_buff == NULL) {
+        s_clip_buff = heap_caps_malloc(CLIP_MAX_BLOCKS * SAMPLE_BUFFER_SIZE * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    }
+    return s_burst_blocks != NULL && s_clip_buff != NULL;
+}
 
 /*  @brief  Initialise and enable the I2S Channel  */
 void i2s_start(i2s_chan_handle_t rx_handle) {
@@ -83,6 +119,12 @@ void i2s_start(i2s_chan_handle_t rx_handle) {
 #else
     i2s_channel_init_std_mode(rx_handle, &config);
 #endif
+    /*  Callbacks can only be registered before the channel is enabled  */
+    i2s_event_callbacks_t callbacks = { .on_recv_q_ovf = on_recv_overflow };
+    i2s_channel_register_event_callback(rx_handle, &callbacks, NULL);
+    if (!audio_buffers_ready()) {
+        ESP_LOGE(TAG, "No PSRAM for the audio buffers; clips will be allocated as they are made");
+    }
     /* Before reading data, start the RX channel first */
     i2s_channel_enable(rx_handle);
 }
@@ -145,7 +187,7 @@ uint32_t get_max_slope(i2s_chan_handle_t rx_handle)  {
 
     size_t samples_read = 0;
     uint32_t slope =0, max_slope = 0, attempt = 0, accum_slope = 0, max_volume = 0;
-    int32_t millis_to_wait = 20,  cur_magnitude = 0,  prv_magnitude = 0;
+    int32_t millis_to_wait = BW_I2S_READ_TIMEOUT_MS,  cur_magnitude = 0,  prv_magnitude = 0;
     int  index;
     /*  Tracked background level, kept between calls.  Zero until the first block has been measured  */
     static float noise_floor = 0;
@@ -164,16 +206,28 @@ uint32_t get_max_slope(i2s_chan_handle_t rx_handle)  {
     }
     /*  Idling overflows the DMA queue, leaving an old partial buffer ahead of newer audio.  */
     /*  Discard one DMA buffer so that join is never scored.                                 */
-    mic_read(rx_handle, i2s_buff, 240, &samples_read, millis_to_wait);
+    mic_read(rx_handle, i2s_buff, BW_I2S_DMA_FRAMES, &samples_read, millis_to_wait);
+
+    /*  From here the audio should be continuous: the burst blocks, then the clip if one follows  */
+    s_burst_count = 0;
+    s_burst_overflow_mark = s_overflows;
+    bool burst_whole = (s_burst_blocks != NULL);
+
     for (attempt = 0; attempt < HIST_DEPTH; attempt ++) {
         max_slope = 0;
         uint32_t peak_index = 0;
+        /*  Kept for the start of the clip if this burst triggers one  */
+        int32_t *block = burst_whole ? s_burst_blocks + attempt * SAMPLE_BUFFER_SIZE : i2s_buff;
         /*  read the entire contents of the I2S device buffer (typically 4096 32-bit words)  */
-        mic_read(rx_handle, i2s_buff, SAMPLE_BUFFER_SIZE, &samples_read, millis_to_wait);
+        mic_read(rx_handle, block, SAMPLE_BUFFER_SIZE, &samples_read, millis_to_wait);
+        if (samples_read != SAMPLE_BUFFER_SIZE) {
+            burst_whole = false;
+            ESP_LOGW(TAG, "Block %d: short I2S read of %d samples", (int) attempt, (int) samples_read);
+        }
         /*  Compare each element in the sample with the previous element in the sample to determine the slope  */
-        for (index=1; index < samples_read; index++) {                  
-            cur_magnitude = i2s_buff[index];
-            prv_magnitude = i2s_buff[index-1];
+        for (index=1; index < samples_read; index++) {
+            cur_magnitude = block[index];
+            prv_magnitude = block[index-1];
             slope = abs_diff_i32(cur_magnitude, prv_magnitude);
 
             /*  Is this slope a record breaker?  */
@@ -197,7 +251,7 @@ uint32_t get_max_slope(i2s_chan_handle_t rx_handle)  {
 
         float slope_rms, freq_hz;
 
-        analyse_block(i2s_buff, samples_read, &slope_rms, &freq_hz);
+        analyse_block(block, samples_read, &slope_rms, &freq_hz);
 
         /*  Read once per block, so a change from the server applies at the next block  */
         const float min_floor = g_settings.min_noise_floor;
@@ -245,6 +299,11 @@ uint32_t get_max_slope(i2s_chan_handle_t rx_handle)  {
     }
     ESP_LOGI(TAG, "Acc Slope %08x, Bird blocks: %d, Max Vol:  %08x, Right Shift: %d", (int) accum_slope, (int) bird_blocks, (int) max_volume, (int) right_shift);
 
+    /*  A short read leaves a gap, so such a burst is not put in front of the clip  */
+    if (burst_whole && (bird_blocks > 0)) {
+        s_burst_count = HIST_DEPTH;
+    }
+
     /*  The number of blocks in this burst that passed the bird test  */
     return (bird_blocks);
 }
@@ -273,88 +332,96 @@ void analyse_block(const int32_t *buf, uint32_t samples, float *slope_rms, float
 }
 
 
-/*  @brief  Builds an entire 16 bit PCM wav file  */
+/*  @brief  Converts one 32-bit block to 16-bit PCM in out, padding a short block with silence.
+ *          (32-bit) b31 : b0  =>  (16-bit)  b15 : b0   note: sign is preserved b31:b23 are lost.
+ *          Clips at full scale, as masking a value outside the 16-bit range wraps it to the opposite sign  */
+static void convert_block16(const int32_t *in, size_t samples, uint16_t *out) {
+    for (size_t index = 0; index < samples; index++) {
+        int32_t sample = in[index] >> right_shift;
+        if (sample > INT16_MAX) {
+            sample = INT16_MAX;
+        } else if (sample < INT16_MIN) {
+            sample = INT16_MIN;
+        }
+        out[index] = (uint16_t) sample;
+    }
+    if (samples < SAMPLE_BUFFER_SIZE) {
+        memset(out + samples, 0, (SAMPLE_BUFFER_SIZE - samples) * sizeof(uint16_t));
+    }
+}
+
+
+/*  @brief  Builds an entire 16 bit PCM wav file.  The clip starts with the blocks that the
+ *          detector scored, and carries on from the very next sample, so the sound that
+ *          triggered it is at the start.  The total length still follows clip_length_s.   */
 void build_clip16(i2s_chan_handle_t rx_handle, const char * filespec)  {
 
     size_t samples_read = 0;
-    int32_t millis_to_wait = 20;
-    int counter = 0,  clip_size;
-    bool read_active = true;
-    /*  Typically = 4096 / 44100 = 0.0928 seconds or 10.8 samples per second  */
-    float seconds_per_sample = (float) ((float) SAMPLE_BUFFER_SIZE / CONFIG_EXAMPLE_SAMPLE_RATE);
+    int32_t millis_to_wait = BW_I2S_READ_TIMEOUT_MS;
+    /*  Typically = 4096 / 44100 = 0.0928 seconds per block, or 10.8 blocks per second  */
+    float seconds_per_block = (float) SAMPLE_BUFFER_SIZE / CONFIG_EXAMPLE_SAMPLE_RATE;
     /*  Typically 5 seconds; set by the server's clip_length_s  */
     float required_clip_length = (float) g_settings.clip_length_s;
-    /*  Typically  = 54 ( 5 seconds * 10.8 = 53.8 rounded up)  */
-    float samples_per_clip = 1 + (required_clip_length / seconds_per_sample);
-    /*  Convert to int for later calculations  */
-    clip_size = (int) samples_per_clip;
-    /*  Note:  maximum length is 64 characters including file path etc  */ 
-    int32_t index;
-    /*  Typically 4096 x 2 x 54  Bytes  */
-    size_t clip_byte_size = SAMPLE_BUFFER_SIZE * sizeof(int16_t) *
-                            ((size_t)clip_size + 1);
-    /*  Set aside appx 44k of RAM for capturing the sample entirely in SPI RAM  */    
-    p_out_buff = calloc(clip_byte_size, 1);
-    if (p_out_buff != NULL ) {
-        // ESP_LOGI(TAG, "Output buffer allocated: %08x  bytes: %04x ", (int) &p_out_buff,  (int) clip_byte_size);
-    }
-    else {
-        ESP_LOGI(TAG, "Output buffer allocation failed");  
-        return;      
+    /*  Typically 55 blocks (5 s), as before: 1 + 5 / 0.0928 = 54.8, truncated, plus one  */
+    size_t clip_blocks = (size_t) (1 + (required_clip_length / seconds_per_block)) + 1;
+    size_t clip_byte_size = SAMPLE_BUFFER_SIZE * sizeof(int16_t) * clip_blocks;
+
+    /*  Normally the buffer made at start-up; a per-clip allocation only if that failed  */
+    uint16_t *out = NULL;
+    bool own_buffer = false;
+    if (s_clip_buff != NULL && clip_blocks <= CLIP_MAX_BLOCKS) {
+        out = s_clip_buff;
+    } else {
+        out = calloc(clip_byte_size, 1);
+        own_buffer = true;
+        if (out == NULL) {
+            ESP_LOGE(TAG, "Output buffer allocation failed");
+            s_burst_count = 0;
+            return;
+        }
     }
 
-    esp_err_t err;
+    /*  The audio is one continuous stretch from the start of the burst, if the burst is used  */
+    size_t lead_blocks = (s_burst_count <= (int) clip_blocks) ? (size_t) s_burst_count : 0;
+    uint32_t overflow_mark = (lead_blocks > 0) ? s_burst_overflow_mark : s_overflows;
+    s_burst_count = 0;
 
-    /*  Capture nn blocks from the I2S interface  */
-    while (read_active) {
-        /*  read from the I2S device and immediately write to the RAM as is  */
-        err = mic_read(rx_handle, i2s_buff, SAMPLE_BUFFER_SIZE, &samples_read, millis_to_wait);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to read from I2S: %s", esp_err_to_name(err));
-            break;
-        }
-        if (samples_read != SAMPLE_BUFFER_SIZE) {
-            ESP_LOGE(TAG, "Samples Read:  %08d", (int) samples_read);
-        }
-        
-        /*  Transcode the entire block from 32-bit to 16-bit on the fly.*/
-        /*  (32- bit) b31 : b0  =>  (16-bit)  b15 : b0   note: sign is preserved b31:b23 are lost  */
-        /*  Clip at full scale, as masking a value outside the 16-bit range wraps it to the opposite sign  */
-        for (index = 0; index < SAMPLE_BUFFER_SIZE; index ++) {
-            int32_t sample = i2s_buff[index] >> right_shift;
-            if (sample > INT16_MAX) {
-                sample = INT16_MAX;
-            } else if (sample < INT16_MIN) {
-                sample = INT16_MIN;
-            }
-            p_out_buff[counter * SAMPLE_BUFFER_SIZE + index] = (uint16_t) sample;
-        }
-        /*  Proceed to the next block from the I2S module  */
-        if (counter < clip_size) {
-            counter++;
-        }
-        /*  All (54) blocks have been captured,  move on  */
-        else {
-            read_active = false;
-        }
-        
+    size_t block = 0;
+    for (; block < lead_blocks; block++) {
+        convert_block16(s_burst_blocks + block * SAMPLE_BUFFER_SIZE, SAMPLE_BUFFER_SIZE,
+                        out + block * SAMPLE_BUFFER_SIZE);
     }
-    
-    //ESP_LOGI(TAG, "Capture complete");
-    if (save_recording(filespec, p_out_buff, clip_byte_size) != 0) {
+
+    /*  Then the rest of the clip from the I2S interface  */
+    int short_reads = 0;
+    for (; block < clip_blocks; block++) {
+        esp_err_t err = mic_read(rx_handle, i2s_buff, SAMPLE_BUFFER_SIZE, &samples_read, millis_to_wait);
+        /*  A failed or short read is padded with silence and recording carries on,
+         *  so the clip is always full length                                        */
+        if (err != ESP_OK || samples_read != SAMPLE_BUFFER_SIZE) {
+            short_reads++;
+            ESP_LOGE(TAG, "Block %d: I2S read %s, %d samples", (int) block, esp_err_to_name(err), (int) samples_read);
+        }
+        convert_block16(i2s_buff, samples_read, out + block * SAMPLE_BUFFER_SIZE);
+    }
+
+    /*  Each overflow is a DMA buffer (~23 ms) of audio missing from the clip  */
+    uint32_t lost = s_overflows - overflow_mark;
+    if (lost == 0 && short_reads == 0) {
+        ESP_LOGI(TAG, "Clip continuous: %d trigger blocks + %d new blocks",
+                 (int) lead_blocks, (int) (clip_blocks - lead_blocks));
+    } else {
+        ESP_LOGW(TAG, "Clip has gaps: %lu DMA buffers dropped, %d short reads (%d trigger blocks + %d new blocks)",
+                 (unsigned long) lost, short_reads, (int) lead_blocks, (int) (clip_blocks - lead_blocks));
+    }
+
+    if (save_recording(filespec, out, clip_byte_size) != 0) {
         ESP_LOGE(TAG, "Failed to save captured clip %s", filespec);
     }
     else {
         ESP_LOGI(TAG, "Captured: %s", filespec);
     }
-    free(p_out_buff);
-    p_out_buff = NULL;
-    
-        //        for (index = 0; index < SAMPLE_BUFFER_SIZE; index++) {
-        //            printf("%08x\t\t\t\t%04x\r\n", (int) i2s_buff[index], (unsigned int) p_out_buff[index] );
-        //            if (p_out_buff[index] == 0) {
-        //                ESP_LOGI(TAG, "Zero Value");   
-        //            }
-        //        }
-
+    if (own_buffer) {
+        free(out);
+    }
 }

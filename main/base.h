@@ -188,6 +188,15 @@ typedef enum    REPORTING_STATE {
 #define BW_RECORD_INTERVAL 10000       /*  10 seconds' pause after recording a clip            */
 #define BW_SAMPLE_INTERVAL 1000        /*  1 second between each test sample                   */
 #define BW_DEFAULT_CLIP_LENGTH 5       /*  Clip length in seconds (up to 10: see send_file)    */
+#define BW_MAX_CLIP_LENGTH  10         /*  Longest clip_length_s the server may set             */
+
+/*  I2S DMA buffering: 6 buffers of 1023 frames (the driver's 4092-byte maximum at 32 bits)
+ *  hold ~139 ms of audio, so a pause between reads (logging, file naming) loses nothing.  */
+#define BW_I2S_DMA_DESC     6
+#define BW_I2S_DMA_FRAMES   1023
+/*  The longest wait for one DMA buffer to fill.  Must exceed a buffer's duration (23.2 ms at
+ *  1023 frames), or every read that catches up with the live audio times out partway.       */
+#define BW_I2S_READ_TIMEOUT_MS  100
 
 #define BW_FLOOR_FALL_RATE  0.2f       /*  Fraction of the gap closed per block when the level is below the floor */
 #define BW_FLOOR_RISE_RATE  1.005f     /*  Floor multiplier per block when the level is above the floor */

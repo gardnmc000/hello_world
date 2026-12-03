@@ -51,6 +51,8 @@ void esp32_init() {
 #else
   i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
 #endif
+  chan_cfg.dma_desc_num = BW_I2S_DMA_DESC;
+  chan_cfg.dma_frame_num = BW_I2S_DMA_FRAMES;
   i2s_new_channel(&chan_cfg, NULL, &rx_handle);
 
   /*  Enable pull-ups for SPI lines for the SD card.  */
