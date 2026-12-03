@@ -43,7 +43,8 @@ static const setting_def_t s_defs[] = {
     {"min_noise_floor",      SET_FLOAT, F(min_noise_floor),      BW_MIN_NOISE_FLOOR,          10000, 2000000},
     {"sample_interval_ms",   SET_U32,   F(sample_interval_ms),   BW_SAMPLE_INTERVAL,            200,   60000},
     {"record_holdoff_s",     SET_U32,   F(record_holdoff_s),     BW_RECORD_INTERVAL / 1000,       0,     600},
-    {"clip_length_s",        SET_U32,   F(clip_length_s),        BW_DEFAULT_CLIP_LENGTH,          1,      BW_MAX_CLIP_LENGTH},
+    {"clip_length_s",        SET_U32,   F(clip_length_s),        BW_DEFAULT_CLIP_LENGTH,          1,      10},
+    {"pre_roll_ms",          SET_U32,   F(pre_roll_ms),          BW_PRE_ROLL_MS,                  0,    5000},
     {"active_start_hour",    SET_U32,   F(active_start_hour),    BW_ACTIVE_START_HOUR,            0,      23},
     {"active_end_hour",      SET_U32,   F(active_end_hour),      BW_ACTIVE_END_HOUR,              1,      24},
     {"reporting_interval_s", SET_U32,   F(reporting_interval_s), BW_REPORTING_INTERVAL_MS / 1000, 60,  86400},
@@ -54,6 +55,8 @@ static const setting_def_t s_defs[] = {
     {"low_battery_sleep_s",  SET_U32,   F(low_battery_sleep_s),  BW_LOW_BATTERY_SLEEP_S,        300,   21600},
 };
 #define NUM_DEFS (sizeof(s_defs) / sizeof(s_defs[0]))
+/*  release.sh reads the ranges above as plain numbers, so clip_length_s keeps a literal 10  */
+_Static_assert(BW_MAX_CLIP_LENGTH == 10, "update clip_length_s's range in s_defs");
 
 uint32_t settings_crc32(const void *data, size_t length)
 {

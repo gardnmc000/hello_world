@@ -37,8 +37,11 @@
 
 //#include "mgstorage.h"
 
-void build_clip16(i2s_chan_handle_t rx_handle, const char * filespec);
-uint32_t get_max_slope(i2s_chan_handle_t rx_handle);
+/*  Continuous listening: see mgaudio.c  */
+bool audio_capture_start(i2s_chan_handle_t rx_handle);
+bool audio_listen(uint32_t max_wait_ms);
+void audio_record_clip(const char *filespec);
+void audio_skip_to_now(void);
 void i2s_start(i2s_chan_handle_t rx_handle);
 void i2s_end (i2s_chan_handle_t rx_handle);
 void analyse_block(const int32_t *buf, uint32_t samples, float *slope_rms, float *freq_hz);

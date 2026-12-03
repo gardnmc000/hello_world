@@ -24,9 +24,11 @@ typedef struct {
     float    min_bird_freq_hz;          /*  A block must read at least this frequency to be a bird  */
     float    bird_level_ratio;          /*  ...and its slope RMS this multiple of the noise floor  */
     float    min_noise_floor;           /*  Lowest the tracked noise floor may fall  */
-    uint32_t sample_interval_ms;        /*  Pause between bursts when nothing was heard  */
+    uint32_t sample_interval_ms;        /*  Unused from 1.6.0, which listens continuously; kept so
+                                            an older config is still accepted                  */
     uint32_t record_holdoff_s;          /*  Pause after recording a clip  */
     uint32_t clip_length_s;             /*  Length of each recorded clip  */
+    uint32_t pre_roll_ms;               /*  Audio before the trigger, included in clip_length_s  */
     uint32_t active_start_hour;         /*  Recording window, GMT: from this hour...  */
     uint32_t active_end_hour;           /*  ...up to (not including) this one; may wrap past midnight  */
     uint32_t reporting_interval_s;      /*  Time between reporting checks  */

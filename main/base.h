@@ -74,7 +74,6 @@ void on_ppp_status(void *arg, esp_event_base_t event_base, int32_t event_id, voi
 void handle_dev_state (void *pvParameters);
 void reporting_task(void *pvParameters);
 void blip_led();
-bool measure_burst_sample(int count);
 char * get_next_record(void);
 int send_file(char * filename);
 
@@ -189,6 +188,7 @@ typedef enum    REPORTING_STATE {
 #define BW_SAMPLE_INTERVAL 1000        /*  1 second between each test sample                   */
 #define BW_DEFAULT_CLIP_LENGTH 5       /*  Clip length in seconds (up to 10: see send_file)    */
 #define BW_MAX_CLIP_LENGTH  10         /*  Longest clip_length_s the server may set             */
+#define BW_PRE_ROLL_MS      1000       /*  Audio kept before the triggering block, within the clip */
 
 /*  I2S DMA buffering: 6 buffers of 1023 frames (the driver's 4092-byte maximum at 32 bits)
  *  hold ~139 ms of audio, so a pause between reads (logging, file naming) loses nothing.  */
@@ -200,6 +200,8 @@ typedef enum    REPORTING_STATE {
 
 #define BW_FLOOR_FALL_RATE  0.2f       /*  Fraction of the gap closed per block when the level is below the floor */
 #define BW_FLOOR_RISE_RATE  1.005f     /*  Floor multiplier per block when the level is above the floor */
+#define BW_FLOOR_RATE_BLOCKS_PER_S 1.83f /*  The scoring rate the two rates above were tuned at (2 blocks
+                                            per ~1.09 s burst); listening continuously they are scaled  */
 #define BW_DELAY_INTERVAL  1000        /*  1 Second general delay macro                        */
 #define BW_HIT_INTERVAL    300         /*  300ms pulse indicates recording took place          */
 #define BW_SYNC_INTERVAL    100        /*  100ms pulse indicates time synced ok                */

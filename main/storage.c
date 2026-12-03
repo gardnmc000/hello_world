@@ -236,8 +236,11 @@ int send_file(char *filename) {
         }
 
         offset += bytes_read;
-        /*  A slow link can take longer than the watchdog timeout to send one clip  */
-        esp_task_wdt_reset();
+        /*  A slow link can take longer than the watchdog timeout to send one clip.  Only the
+         *  reporting task is watched; the startup status report is sent before it exists.  */
+        if (esp_task_wdt_status(NULL) == ESP_OK) {
+            esp_task_wdt_reset();
+        }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 

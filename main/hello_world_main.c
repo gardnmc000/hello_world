@@ -403,10 +403,16 @@ void reporting_task(void *pvParameters)
 void handle_dev_state(void *pvParameters)
 {
     (void)pvParameters;
-    int tick_count = 0;
 
     ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
-    
+
+    /*  From here the microphone is read without a break; see mgaudio.c  */
+    if (!audio_capture_start(rx_handle)) {
+        ESP_LOGE(MAIN_TAG, "Audio capture could not start; restarting");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
+    }
+
     bool was_active = true;
 
     for (;;) {
@@ -432,32 +438,24 @@ void handle_dev_state(void *pvParameters)
         }
         if (!active) {
             vTaskDelay(pdMS_TO_TICKS(BW_WDT_FEED_INTERVAL_MS / 2));
+            audio_skip_to_now();
             continue;
         }
 
-        bool hit = measure_burst_sample(tick_count++);
-        if (hit) {
+        /*  Scores every block as it arrives; back every half second for the checks above  */
+        if (audio_listen(500)) {
             gpio_set_level(LED_GREEN, LED_ON);
             if (make_clip_filename()) {
-                build_clip16(rx_handle, filespec);
+                audio_record_clip(filespec);
             } else {
                 ESP_LOGE(MAIN_TAG, "Unable to create timestamped filename; clip not recorded");
             }
             gpio_set_level(LED_GREEN, LED_OFF);
             /*  Up to 600 s, which is under the 10-minute watchdog, so one wait is safe  */
             vTaskDelay((TickType_t) g_settings.record_holdoff_s * configTICK_RATE_HZ);
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(g_settings.sample_interval_ms));
+            audio_skip_to_now();
         }
     }
-}
-
-
-/*  Read a burst of HIST_DEPTH samples from the i2s subsystem to check for consistent high frequency audio like bird sound  */
-bool measure_burst_sample(int count) {
-  (void) count;
-  /*  One block passing the bird test is enough, because a call can end partway through a burst  */
-  return get_max_slope(rx_handle) >= 1;
 }
 
 static const char *reset_reason_text(esp_reset_reason_t reason)
