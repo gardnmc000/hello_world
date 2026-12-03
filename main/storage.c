@@ -153,6 +153,8 @@ void close_data_socket(void) {
     }
 }
 
+static long clip_file_size(const char *filename);
+
 int send_file(char *filename) {
     static const uint8_t signature[8] = {0x19, 0x57, 0x55, 0xaa, 0xc0, 0x03, 0xf0, 0x0f};
     struct timeval io_timeout = {.tv_sec = 15, .tv_usec = 0};
@@ -190,9 +192,28 @@ int send_file(char *filename) {
     ota_mark_valid("server sent READY");
 
     size_t filename_length = strlen(filename);
-    if (filename_length >= 64 ||
-        !send_buffer(sock, filename, filename_length) ||
-        !receive_exact(sock, rxbuffer, 2) ||
+    if (filename_length >= 64 || !send_buffer(sock, filename, filename_length)) {
+        ESP_LOGE(STORAGE_TAG, "Failed to send filename");
+        goto cleanup;
+    }
+    /*  A .flac name (1.7.0 on) is followed by the file size, little endian, so the server
+     *  can tell a complete upload from one that stopped short                            */
+    if (filename_length == BW_FLAC_NAME_LEN) {
+        long size = clip_file_size(filename);
+        uint8_t size_le[4];
+        if (size <= 0) {
+            ESP_LOGE(STORAGE_TAG, "Cannot read the size of %s", filename);
+            goto cleanup;
+        }
+        for (int b = 0; b < 4; b++) {
+            size_le[b] = (uint8_t) ((uint32_t) size >> (8 * b));
+        }
+        if (!send_buffer(sock, size_le, sizeof(size_le))) {
+            ESP_LOGE(STORAGE_TAG, "Failed to send the size of %s", filename);
+            goto cleanup;
+        }
+    }
+    if (!receive_exact(sock, rxbuffer, 2) ||
         memcmp(rxbuffer, "GO", 2) != 0) {
         ESP_LOGE(STORAGE_TAG, "Server rejected filename or did not provide GO");
         goto cleanup;
@@ -348,8 +369,19 @@ void mount_sdcard(void) {
 }
 
 
-/*  Scan the output directory, and identify the index number for the first file encountered with a '.wav' extensions    */
-/*  Return the index number for use by the caller                                                                       */
+bool is_clip_file_name(const char *name) {
+  if (name == NULL) {
+    return false;
+  }
+  size_t length = strlen(name);
+  const char *extension = strrchr(name, '.');
+  return extension != NULL &&
+         ((length == BW_CLIP_NAME_LEN && strcmp(extension, ".wav") == 0) ||
+          (length == BW_FLAC_NAME_LEN && strcmp(extension, ".flac") == 0));
+}
+
+/*  Scan the output directory for the first pending clip (.wav, or .flac from 1.7.0)      */
+/*  Return 1 when found, 0 when empty, or -1 when the directory cannot be scanned          */
 int get_next_dir_entry(char * filename) {
   return get_next_dir_entry_excluding(filename, NULL, 0);
 }
@@ -373,9 +405,7 @@ int get_next_dir_entry_excluding(char * filename, const char (*skip)[BW_CLIP_NAM
   int result = 0;
   struct dirent *dir;
   while ((dir = readdir(d)) != NULL) {
-    const char *extension = strrchr(dir->d_name, '.');
-    if (dir->d_type == DT_REG && extension != NULL &&
-        strcmp(extension, ".wav") == 0 && strlen(dir->d_name) == BW_CLIP_NAME_LEN) {
+    if (dir->d_type == DT_REG && is_clip_file_name(dir->d_name)) {
       bool skipped = false;
       for (int i = 0; i < skip_count && !skipped; i++) {
         skipped = strcmp(dir->d_name, skip[i]) == 0;
@@ -547,18 +577,24 @@ static bool make_unique_recording_name(const char *filespec, char *name, size_t 
       name[name_length - 1] = '0' + stepped % 10;
     }
 
-    char pending_path[160];
-    char archive_path[160];
-    struct stat st;
-    int length = snprintf(pending_path, sizeof(pending_path), SD_MOUNT_POINT "/%s.wav", name);
-    if (length < 0 || length >= (int)sizeof(pending_path)) {
-      return false;
+    /*  Unique across both formats, pending and archived  */
+    static const char *const extensions[] = {".wav", ".flac"};
+    bool taken = false;
+    for (int e = 0; e < 2 && !taken; e++) {
+      char pending_path[160];
+      char archive_path[160];
+      struct stat st;
+      int length = snprintf(pending_path, sizeof(pending_path), SD_MOUNT_POINT "/%s%s", name, extensions[e]);
+      if (length < 0 || length >= (int)sizeof(pending_path)) {
+        return false;
+      }
+      length = snprintf(archive_path, sizeof(archive_path), SD_MOUNT_POINT "/archive/%s%s", name, extensions[e]);
+      if (length < 0 || length >= (int)sizeof(archive_path)) {
+        return false;
+      }
+      taken = stat(pending_path, &st) == 0 || stat(archive_path, &st) == 0;
     }
-    length = snprintf(archive_path, sizeof(archive_path), SD_MOUNT_POINT "/archive/%s.wav", name);
-    if (length < 0 || length >= (int)sizeof(archive_path)) {
-      return false;
-    }
-    if (stat(pending_path, &st) != 0 && stat(archive_path, &st) != 0) {
+    if (!taken) {
       return true;
     }
   }
@@ -628,6 +664,76 @@ int save_recording(const char *filespec, const void *pcm_data, size_t pcm_length
   return result;
 }
 
+
+
+/*  Saves an already encoded clip, through a .part file renamed when complete, as
+ *  save_recording does for a WAV                                                     */
+int save_clip_bytes(const char *filespec, const char *extension, const void *data, size_t length)
+{
+  if (filespec == NULL || extension == NULL || data == NULL || strchr(filespec, '/') != NULL ||
+      !lock_storage()) {
+    ESP_LOGE(STORAGE_TAG, "Invalid recording or unable to lock storage");
+    return -1;
+  }
+
+  char unique_name[64];
+  if (!make_unique_recording_name(filespec, unique_name, sizeof(unique_name))) {
+    ESP_LOGE(STORAGE_TAG, "No unique recording name available for %s", filespec);
+    unlock_storage();
+    return -1;
+  }
+
+  char temporary_path[160];
+  char recording_path[160];
+  int temporary_length = snprintf(temporary_path, sizeof(temporary_path),
+                                  SD_MOUNT_POINT "/%s.part", unique_name);
+  int recording_length = snprintf(recording_path, sizeof(recording_path),
+                                  SD_MOUNT_POINT "/%s%s", unique_name, extension);
+  if (temporary_length < 0 || temporary_length >= (int)sizeof(temporary_path) ||
+      recording_length < 0 || recording_length >= (int)sizeof(recording_path)) {
+    ESP_LOGE(STORAGE_TAG, "Recording path is too long");
+    unlock_storage();
+    return -1;
+  }
+
+  FILE *recording = fopen(temporary_path, "wb");
+  if (recording == NULL) {
+    ESP_LOGE(STORAGE_TAG, "Failed to open %s: errno %d", temporary_path, errno);
+    unlock_storage();
+    return -1;
+  }
+  bool write_ok = fwrite(data, 1, length, recording) == length;
+  if (fclose(recording) != 0) {
+    write_ok = false;
+  }
+
+  int result = -1;
+  if (write_ok && rename(temporary_path, recording_path) == 0) {
+    result = 0;
+  } else {
+    ESP_LOGE(STORAGE_TAG, "Failed to complete recording %s: errno %d", recording_path, errno);
+    unlink(temporary_path);
+  }
+  unlock_storage();
+  return result;
+}
+
+/*  Size of a file in the card's top folder, or -1  */
+static long clip_file_size(const char *filename)
+{
+  if (!lock_storage()) {
+    return -1;
+  }
+  char path[320];
+  struct stat st;
+  long size = -1;
+  int n = snprintf(path, sizeof(path), "%s/%s", SD_MOUNT_POINT, filename);
+  if (n > 0 && n < (int)sizeof(path) && stat(path, &st) == 0) {
+    size = (long) st.st_size;
+  }
+  unlock_storage();
+  return size;
+}
 
 
 /**

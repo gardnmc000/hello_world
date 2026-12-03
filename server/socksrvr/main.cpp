@@ -28,17 +28,24 @@
 int storeblock(char * filename, char * block, int blocksize);
 
 #define CLIP_NAME_LEN 22
+#define FLAC_NAME_LEN 23
 
 /*  The name comes from the network, so it must be exactly a clip name:
  *    D (or E, for a name moved on after a clash), 6 lowercase hex digits from the MAC,
  *    11 timestamp digits (yy ddd hh mm ss), then ".wav". That is always 22 bytes.
+ *    From firmware 1.7.0, ".flac" instead: 23 bytes, read as the 22 bytes every name
+ *    has, then one more when they end ".fla". A status report is "S...txt", 22 bytes.
  *
  *  TEMPORARY: names starting "D_" come from units still on the old firmware
  *  (D_4c30), whose 24-byte names arrive cut to 22. They are accepted as before,
  *  as long as they are plain file names. Remove this once D_4c30 is updated.  */
 static bool valid_clip_name(const char *name, int length)
 {
-	if (length != CLIP_NAME_LEN) {
+	if (length == FLAC_NAME_LEN) {
+		if (name[0] != 'D' && name[0] != 'E') {
+			return false;
+		}
+	} else if (length != CLIP_NAME_LEN) {
 		return false;
 	}
 	if (name[0] == 'D' && name[1] == '_') {
@@ -64,7 +71,44 @@ static bool valid_clip_name(const char *name, int length)
 			return false;
 		}
 	}
+	if (length == FLAC_NAME_LEN) {
+		return memcmp(name + 18, ".flac", 5) == 0;
+	}
 	return memcmp(name + 18, report ? ".txt" : ".wav", 4) == 0;
+}
+
+static bool is_report_name(const char *name);
+
+static bool is_flac_name(const char *name)
+{
+	return strlen(name) == FLAC_NAME_LEN;
+}
+
+/*  Whether an upload arrived whole, from its contents:
+ *    .flac   the size the unit sent ahead of the data (1.7.0 on)
+ *    .wav    the size in its RIFF header (8 bytes more than the RIFF chunk size)
+ *    .txt    no size to go by: whole if the unit closed the connection normally  */
+static bool upload_complete(const char *name, const char *path, long received,
+                            long expected, bool closed_normally)
+{
+	if (is_flac_name(name)) {
+		return expected > 0 && received == expected;
+	}
+	if (is_report_name(name)) {
+		return closed_normally;
+	}
+	unsigned char header[8];
+	FILE *f = fopen(path, "rb");
+	bool ok = false;
+	if (f != NULL) {
+		if (fread(header, 1, 8, f) == 8 && memcmp(header, "RIFF", 4) == 0) {
+			long riff = (long) header[4] | ((long) header[5] << 8) |
+			            ((long) header[6] << 16) | ((long) header[7] << 24);
+			ok = riff + 8 == received;
+		}
+		fclose(f);
+	}
+	return ok;
 }
 
 /*  Status reports (firmware 1.5.2 on): "S" + the same id and timestamp as a clip +
@@ -75,7 +119,7 @@ static bool is_report_name(const char *name)
 }
 
 /*  Uploads are stored per unit:
- *    $BW_CLIPS_DIR/<id>/<clip>.wav             (default ~/clips)
+ *    $BW_CLIPS_DIR/<id>/<clip>.wav or .flac    (default ~/clips)
  *    $BW_CLIPS_DIR/<id>/reports/<report>.txt
  *  The id is the 6 hex digits after the first letter of a checked name, or, for the
  *  old "D_xxxx_..." names (D_4c30), the 4 characters after "D_". Folders are made
@@ -751,7 +795,7 @@ int main(void)
 			}
 			else {
 
-				/*  Expect filename "Dxxxxxxyydddhhmmss.wav" (older units: "D_xxxx_yydddhhmmss.wav")  */
+				/*  Expect filename "Dxxxxxxyydddhhmmss.wav" or, from 1.7.0, ".flac" (older units: "D_xxxx_yydddhhmmss.wav")  */
 				/*  A name can arrive split across packets, so collect all 22 bytes;
 				 *  a shorter one ends with the 15 s timeout and is refused below  */
 				memset(nambuf, 0, 32);
@@ -768,6 +812,35 @@ int main(void)
 					close(new_fd);
 					exit(1);
 				}
+				/*  A FLAC clip (1.7.0 on): one more name byte, then its size, 4 bytes little endian  */
+				long expected_size = -1;
+				if (val == CLIP_NAME_LEN && memcmp(nambuf + 18, ".fla", 4) == 0) {
+					unsigned char size_le[4];
+					int got = 0;
+					while (val < FLAC_NAME_LEN) {
+						int r = recv(new_fd, nambuf + val, FLAC_NAME_LEN - val, 0);
+						if (r <= 0) {
+							break;
+						}
+						val += r;
+					}
+					while (val == FLAC_NAME_LEN && got < 4) {
+						int r = recv(new_fd, size_le + got, 4 - got, 0);
+						if (r <= 0) {
+							break;
+						}
+						got += r;
+					}
+					if (got == 4) {
+						expected_size = (long) size_le[0] | ((long) size_le[1] << 8) |
+						                ((long) size_le[2] << 16) | ((long) size_le[3] << 24);
+					}
+					if (expected_size <= 0 || expected_size > 999L * BLOCKLEN) {
+						printf("No valid size after FLAC name from %s\n", s);
+						close(new_fd);
+						exit(1);
+					}
+				}
 				if (!valid_clip_name(nambuf, val)) {
 					printf("Rejected filename from %s: ", s);
 					for (i = 0; i < val; i++) {
@@ -783,13 +856,24 @@ int main(void)
 					close(new_fd);
 					exit(1);
 				}
-				if (is_report_name(nambuf)) {
-					unlink(filename);      /*  A resent report replaces, never appends  */
+				/*  Received into <name>.part, and renamed only once the upload is known to be
+				 *  whole, so a file never holds a partial upload with a resend after it
+				 *  (before 1.7.0 each block was appended to the clip itself)             */
+				char partname[540];
+				snprintf(partname, sizeof(partname), "%s.part", filename);
+				FILE *part = fopen(partname, "wb");
+				if (part == NULL) {
+					printf("Unable to create %s\n", partname);
+					close(new_fd);
+					exit(1);
 				}
+				long received = 0;
 				printf("Filename is %s\r\n", filename);
 
 				if (send(new_fd, "GO", 2, 0) == -1) {
 						perror("send GO failed");
+						fclose(part);
+						unlink(partname);
 						close(new_fd);
 						exit(1);
 				}
@@ -818,7 +902,12 @@ int main(void)
 					}
 
 					// Process valid data inside the loop
-					storeblock(filename, inbuf, val);
+					if (fwrite(inbuf, 1, val, part) != (size_t) val) {
+						printf("Write to %s failed\n", partname);
+						connection_ok = false;
+						break;
+					}
+					received += val;
 					i++;
 
 					sprintf(outbuf, "OK%03d", i);
@@ -839,6 +928,31 @@ int main(void)
 					loctim = localtime(&rawtime);
 					sprintf(sztime, "%04d/%02d/%02d %02d:%02d", loctim->tm_year+1900, loctim->tm_mon+1, loctim->tm_mday, loctim->tm_hour, loctim->tm_min);
 					printf("%s Received %d packets total for file %s\n\n", sztime, i, nambuf);
+				}
+
+				/*  Whole: replaces any earlier copy.  Not whole: kept as <name>.partial, for
+				 *  inspection only; the unit sends the clip again unless it saw every block
+				 *  acknowledged, and a .wav that closed normally is kept as received          */
+				bool closed_normally = connection_ok;
+				if (fclose(part) != 0) {
+					printf("Closing %s failed\n", partname);
+					closed_normally = false;
+				}
+				bool whole = upload_complete(nambuf, partname, received, expected_size, closed_normally);
+				if (whole || (closed_normally && !is_flac_name(nambuf))) {
+					if (!whole) {
+						printf("Warning: %s size does not match its header (%ld bytes); kept as received\n",
+						       nambuf, received);
+					}
+					if (rename(partname, filename) != 0) {
+						perror("rename upload");
+					}
+				} else {
+					char partial[560];
+					snprintf(partial, sizeof(partial), "%s.partial", filename);
+					rename(partname, partial);
+					printf("Incomplete upload of %s: %ld bytes%s; kept as %s\n", nambuf, received,
+					       expected_size > 0 ? " of the size the unit sent" : "", partial);
 				}
 
 				// Guaranteed child cleanup

@@ -121,7 +121,7 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(esp_task_wdt_reconfigure(&wdt_config));
 
-    if (xTaskCreate(handle_dev_state, "sampler", 8192, NULL, 6, NULL) != pdPASS) {
+    if (xTaskCreate(handle_dev_state, "sampler", 16384, NULL, 6, NULL) != pdPASS) {
         ESP_LOGE(MAIN_TAG, "Failed to create sampling task");
         ESP_ERROR_CHECK(ESP_FAIL);
     }

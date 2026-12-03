@@ -15,6 +15,8 @@
 #include "driver/i2s_pdm.h"
 #include "esp_heap_caps.h"
 #include "freertos/semphr.h"
+#include "esp_timer.h"
+#include "FLAC/stream_encoder.h"
 #include <string.h>
 
 
@@ -92,6 +94,12 @@ static bool s_ring_gap[RING_BLOCKS];            /*  Audio lost just before or wi
 static volatile uint32_t s_write_seq = 0;       /*  Blocks captured so far: the next block number  */
 static SemaphoreHandle_t s_block_ready = NULL;  /*  Given by the capture task after each block  */
 static uint16_t *s_clip_buff = NULL;            /*  The 16-bit clip, at the longest clip_length_s  */
+
+/*  FLAC output (1.7.0): room for the clip even if it does not compress at all, plus frame
+ *  and metadata headers.  NULL if PSRAM is short, and clips are then saved as WAV.        */
+#define FLAC_BUFF_BYTES (CLIP_MAX_BLOCKS * SAMPLE_BUFFER_SIZE * sizeof(int16_t) + 64 * 1024)
+static uint8_t *s_flac_buff = NULL;
+static int32_t *s_flac_in = NULL;               /*  One block widened to 32 bits for the encoder  */
 
 /*  Scoring state, used only by the sampler task  */
 static uint32_t s_read_seq = 0;                 /*  Next block to score  */
@@ -273,6 +281,14 @@ static void capture_task(void *arg) {
 bool audio_capture_start(i2s_chan_handle_t rx_handle) {
     s_ring = heap_caps_malloc((size_t) RING_BLOCKS * SAMPLE_BUFFER_SIZE * sizeof(int32_t), MALLOC_CAP_SPIRAM);
     s_clip_buff = heap_caps_malloc(CLIP_MAX_BLOCKS * SAMPLE_BUFFER_SIZE * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+#if BW_CLIP_FLAC
+    /*  Without these, clips are saved as WAV, as before 1.7.0  */
+    s_flac_buff = heap_caps_malloc(FLAC_BUFF_BYTES, MALLOC_CAP_SPIRAM);
+    s_flac_in = heap_caps_malloc(SAMPLE_BUFFER_SIZE * sizeof(int32_t), MALLOC_CAP_SPIRAM);
+    if (s_flac_buff == NULL || s_flac_in == NULL) {
+        ESP_LOGE(TAG, "No memory for FLAC encoding; clips will be saved as WAV");
+    }
+#endif
     s_block_ready = xSemaphoreCreateBinary();
     if (s_ring == NULL || s_clip_buff == NULL || s_block_ready == NULL) {
         ESP_LOGE(TAG, "No memory for the audio ring (%u KB) and clip buffer",
@@ -422,6 +438,98 @@ static int clip_right_shift(uint32_t max_volume) {
     return 9;
 }
 
+/*  ------------------------------------------------------------------------------------------
+ *  FLAC (1.7.0 on).  The finished 16-bit clip is encoded from RAM into s_flac_buff, then
+ *  saved.  Lossless: decoded, it is the same 44.1 kHz 16-bit audio, sample for sample.
+ *  libFLAC 1.4.3 (components/libflac), at BW_FLAC_LEVEL.
+ *  ------------------------------------------------------------------------------------------  */
+
+typedef struct {
+    uint8_t *buf;
+    size_t cap, len, pos;
+} flac_out_t;
+
+static FLAC__StreamEncoderWriteStatus flac_write(const FLAC__StreamEncoder *encoder, const FLAC__byte buffer[],
+                                                 size_t bytes, uint32_t samples, uint32_t current_frame, void *ctx) {
+    (void) encoder;
+    (void) samples;
+    (void) current_frame;
+    flac_out_t *out = ctx;
+    if (out->pos + bytes > out->cap) {
+        return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
+    }
+    memcpy(out->buf + out->pos, buffer, bytes);
+    out->pos += bytes;
+    if (out->pos > out->len) {
+        out->len = out->pos;
+    }
+    return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+}
+
+/*  Seek and tell let the encoder go back and complete the header (length, MD5) at the end  */
+static FLAC__StreamEncoderSeekStatus flac_seek(const FLAC__StreamEncoder *encoder, FLAC__uint64 offset, void *ctx) {
+    (void) encoder;
+    flac_out_t *out = ctx;
+    if (offset > out->len) {
+        return FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR;
+    }
+    out->pos = (size_t) offset;
+    return FLAC__STREAM_ENCODER_SEEK_STATUS_OK;
+}
+
+static FLAC__StreamEncoderTellStatus flac_tell(const FLAC__StreamEncoder *encoder, FLAC__uint64 *offset, void *ctx) {
+    (void) encoder;
+    *offset = ((flac_out_t *) ctx)->pos;
+    return FLAC__STREAM_ENCODER_TELL_STATUS_OK;
+}
+
+/*  @brief  Encodes samples of 16-bit mono PCM into s_flac_buff.  True with *out_len set  */
+static bool encode_flac(const uint16_t *pcm, size_t samples, size_t *out_len) {
+    *out_len = 0;
+    FLAC__StreamEncoder *encoder = FLAC__stream_encoder_new();
+    if (encoder == NULL) {
+        ESP_LOGE(TAG, "FLAC: no memory for the encoder");
+        return false;
+    }
+    flac_out_t out = { .buf = s_flac_buff, .cap = FLAC_BUFF_BYTES, .len = 0, .pos = 0 };
+
+    /*  The level first, as it resets the settings it covers  */
+    bool ok = FLAC__stream_encoder_set_compression_level(encoder, BW_FLAC_LEVEL) &&
+              FLAC__stream_encoder_set_channels(encoder, 1) &&
+              FLAC__stream_encoder_set_bits_per_sample(encoder, 16) &&
+              FLAC__stream_encoder_set_sample_rate(encoder, CONFIG_EXAMPLE_SAMPLE_RATE) &&
+              FLAC__stream_encoder_set_total_samples_estimate(encoder, samples);
+    if (ok) {
+        FLAC__StreamEncoderInitStatus init = FLAC__stream_encoder_init_stream(encoder, flac_write, flac_seek,
+                                                                              flac_tell, NULL, &out);
+        if (init != FLAC__STREAM_ENCODER_INIT_STATUS_OK) {
+            ESP_LOGE(TAG, "FLAC: init failed: %s", FLAC__StreamEncoderInitStatusString[init]);
+            ok = false;
+        }
+    }
+    for (size_t done = 0; ok && done < samples; ) {
+        size_t n = samples - done;
+        if (n > SAMPLE_BUFFER_SIZE) {
+            n = SAMPLE_BUFFER_SIZE;
+        }
+        for (size_t i = 0; i < n; i++) {
+            s_flac_in[i] = (int16_t) pcm[done + i];
+        }
+        ok = FLAC__stream_encoder_process_interleaved(encoder, s_flac_in, n);
+        done += n;
+    }
+    if (ok) {
+        ok = FLAC__stream_encoder_finish(encoder);
+    }
+    if (!ok) {
+        ESP_LOGE(TAG, "FLAC: encoding failed: %s",
+                 FLAC__StreamEncoderStateString[FLAC__stream_encoder_get_state(encoder)]);
+    }
+    FLAC__stream_encoder_delete(encoder);
+    *out_len = out.len;
+    return ok && out.len > 0;
+}
+
 /*  @brief  Builds the 16-bit wav file for the last trigger: pre_roll_ms of audio before the
  *          triggering block, then the trigger and what follows, clip_length_s in all.
  *          Waits for the rest of the clip to be captured, then saves it.                  */
@@ -501,6 +609,26 @@ void audio_record_clip(const char *filespec) {
     }
 
     size_t clip_byte_size = clip_blocks * SAMPLE_BUFFER_SIZE * sizeof(uint16_t);
+
+#if BW_CLIP_FLAC
+    if (s_flac_buff != NULL && s_flac_in != NULL) {
+        int64_t started = esp_timer_get_time();
+        size_t flac_len = 0;
+        if (encode_flac(s_clip_buff, clip_blocks * SAMPLE_BUFFER_SIZE, &flac_len)) {
+            ESP_LOGI(TAG, "FLAC: %u KB from %u KB (%d%%) in %d ms",
+                     (unsigned) (flac_len / 1024), (unsigned) (clip_byte_size / 1024),
+                     (int) (100 * flac_len / clip_byte_size), (int) ((esp_timer_get_time() - started) / 1000));
+            if (save_clip_bytes(filespec, ".flac", s_flac_buff, flac_len) == 0) {
+                ESP_LOGI(TAG, "Captured: %s.flac", filespec);
+                return;
+            }
+            ESP_LOGE(TAG, "Failed to save %s.flac; saving it as WAV instead", filespec);
+        } else {
+            ESP_LOGE(TAG, "FLAC encoding failed; saving %s as WAV instead", filespec);
+        }
+    }
+#endif
+    /*  As before 1.7.0, and the fallback: a clip is never lost to the encoder  */
     if (save_recording(filespec, s_clip_buff, clip_byte_size) != 0) {
         ESP_LOGE(TAG, "Failed to save captured clip %s", filespec);
     }

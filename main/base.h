@@ -189,6 +189,8 @@ typedef enum    REPORTING_STATE {
 #define BW_DEFAULT_CLIP_LENGTH 5       /*  Clip length in seconds (up to 10: see send_file)    */
 #define BW_MAX_CLIP_LENGTH  10         /*  Longest clip_length_s the server may set             */
 #define BW_PRE_ROLL_MS      1000       /*  Audio kept before the triggering block, within the clip */
+#define BW_CLIP_FLAC        1          /*  1.7.0: save clips as FLAC (lossless); 0 for WAV         */
+#define BW_FLAC_LEVEL       5          /*  libFLAC compression level, 0 (fastest) to 8              */
 
 /*  I2S DMA buffering: 6 buffers of 1023 frames (the driver's 4092-byte maximum at 32 bits)
  *  hold ~139 ms of audio, so a pause between reads (logging, file naming) loses nothing.  */
