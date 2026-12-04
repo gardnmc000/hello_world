@@ -293,6 +293,9 @@ def parse(path):
     s, e = values.get("active_start_hour", ("", 0))[1], values.get("active_end_hour", ("", 24))[1]
     if s == e:
         problems.append(f"active_start_hour and active_end_hour are both {s:g}: that window is empty")
+    s, e = values.get("upload_start_hour", ("", 0))[1], values.get("upload_end_hour", ("", 24))[1]
+    if s == e:
+        problems.append(f"upload_start_hour and upload_end_hour are both {s:g}: that window is empty")
     return problems, values
 
 problems, values = parse(cfg_path)

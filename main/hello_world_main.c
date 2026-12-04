@@ -178,6 +178,12 @@ static bool send_pending_files(void)
 
     while ((result = get_next_dir_entry_excluding(filename, skip, skip_count)) > 0) {
         esp_task_wdt_reset();
+        /*  A long backlog stops when the window closes, rather than transmit into the
+         *  recording hours; the rest wait on the card for the next window              */
+        if (!settings_upload_active()) {
+            ESP_LOGW(MAIN_TAG, "Upload window closed; %s and any later clips wait for the next one", filename);
+            return false;
+        }
         ESP_LOGI(MAIN_TAG, "Sending pending clip: %s", filename);
         sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
         if (sock < 0) {
@@ -283,6 +289,7 @@ void reporting_task(void *pvParameters)
     const TickType_t feed_interval = pdMS_TO_TICKS(BW_WDT_FEED_INTERVAL_MS);
     /*  The startup connection has just checked for firmware  */
     TickType_t last_fw_check = xTaskGetTickCount();
+    bool upload_was_open = true;    /*  Logs the first change, as for the recording window  */
 
     ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
 
@@ -315,6 +322,20 @@ void reporting_task(void *pvParameters)
         if (battery_guard_is_low(battery_mv) && !ota_on_trial()) {
             ESP_LOGW(MAIN_TAG, "Battery %d mV is low; sleeping between samples", battery_mv);
             s_sleep_for_battery_mv = battery_mv;
+            continue;
+        }
+
+        /*  Outside the upload window the modem stays off: no clips, report, settings or
+         *  firmware check. Clips wait on the card; whatever is due goes when it opens.  */
+        bool upload_open = settings_upload_active();
+        if (upload_open != upload_was_open) {
+            ESP_LOGI(MAIN_TAG, "%s the upload window (%02u:00 to %02u:00 GMT)%s",
+                     upload_open ? "Entering" : "Leaving",
+                     (unsigned) g_settings.upload_start_hour, (unsigned) g_settings.upload_end_hour,
+                     upload_open ? "" : "; clips will wait on the card until it opens");
+            upload_was_open = upload_open;
+        }
+        if (!upload_open) {
             continue;
         }
 

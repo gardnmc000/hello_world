@@ -218,6 +218,13 @@ typedef enum    REPORTING_STATE {
 #define BW_ACTIVE_START_HOUR        0   /*  Recording starts at this hour                      */
 #define BW_ACTIVE_END_HOUR          24  /*  ...and stops at the start of this hour             */
 
+/*  Upload window defaults (GMT): the whole day, as before 1.8.0. Outside the window the
+ *  unit does not connect at all and clips wait on the card; inside it reporting_interval_s
+ *  applies as usual. Set upload_start_hour / upload_end_hour to dusk and dawn to move
+ *  the modem's transmissions (and their RF breakthrough) away from the dawn chorus.       */
+#define BW_UPLOAD_START_HOUR        0   /*  Uploads may start at this hour                     */
+#define BW_UPLOAD_END_HOUR          24  /*  ...and stop at the start of this hour              */
+
 #define BW_REPORTING_DAY_HOUR       03  /*  The hour that dawn breaks daylight starts           */       
 #define BW_REPORTING_NIGHT_HOUR     25  /*  The hour that dusk breaks daylight end              */       
 

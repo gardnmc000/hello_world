@@ -48,6 +48,8 @@ static const setting_def_t s_defs[] = {
     {"active_start_hour",    SET_U32,   F(active_start_hour),    BW_ACTIVE_START_HOUR,            0,      23},
     {"active_end_hour",      SET_U32,   F(active_end_hour),      BW_ACTIVE_END_HOUR,              1,      24},
     {"reporting_interval_s", SET_U32,   F(reporting_interval_s), BW_REPORTING_INTERVAL_MS / 1000, 60,  86400},
+    {"upload_start_hour",    SET_U32,   F(upload_start_hour),    BW_UPLOAD_START_HOUR,            0,      23},
+    {"upload_end_hour",      SET_U32,   F(upload_end_hour),      BW_UPLOAD_END_HOUR,              1,      24},
     {"fw_check_interval_h",  SET_U32,   F(fw_check_interval_h),  BW_OTA_CHECK_INTERVAL_MS / 3600000, 1,  168},
     {"ota_min_battery_mv",   SET_U32,   F(ota_min_battery_mv),   BW_OTA_MIN_BATTERY_MV,        3300,    4000},
     {"low_battery_mv",       SET_U32,   F(low_battery_mv),       BW_LOW_BATTERY_MV,            3000,    3800},
@@ -160,6 +162,15 @@ static int parse_text(const char *text, size_t length, bw_settings_t *s, bool lo
         rejected++;
     }
 
+    /*  An empty window would stop the unit ever connecting, so no setting could undo it  */
+    if (s->upload_start_hour == s->upload_end_hour) {
+        if (log) ESP_LOGE(SET_TAG, "Refused upload hours %u to %u (an empty window); uploading all day",
+                          (unsigned) s->upload_start_hour, (unsigned) s->upload_end_hour);
+        s->upload_start_hour = BW_UPLOAD_START_HOUR;
+        s->upload_end_hour = BW_UPLOAD_END_HOUR;
+        rejected++;
+    }
+
     /*  Without a gap the unit would wake, start, and fall straight back to sleep  */
     if (s->resume_battery_mv < s->low_battery_mv + 100) {
         if (log) ESP_LOGE(SET_TAG, "Refused low/resume battery %u/%u mV (resume must be at least 100 mV higher); "
@@ -255,17 +266,30 @@ int settings_apply_text(const char *text, size_t length)
 uint32_t settings_crc(void)      { return s_crc; }
 uint8_t  settings_rejected(void) { return s_rejected; }
 
-bool settings_recording_active(void)
+/*  True if the current GMT hour is in [start, end), which may wrap past midnight.
+ *  True while the clock is not set.                                                */
+static bool hour_in_window(uint32_t start, uint32_t end)
 {
     time_t now = time(NULL);
     struct tm t;
     if (now < 1700000000 || gmtime_r(&now, &t) == NULL) {
-        return true;        /*  Clock not set yet: record rather than miss birds  */
+        return true;
     }
-    uint32_t start = g_settings.active_start_hour, end = g_settings.active_end_hour;
     uint32_t hour = (uint32_t) t.tm_hour;
     if (start < end) {
         return hour >= start && hour < end;
     }
     return hour >= start || hour < end;     /*  The window wraps past midnight  */
+}
+
+bool settings_recording_active(void)
+{
+    /*  Clock not set yet: record rather than miss birds  */
+    return hour_in_window(g_settings.active_start_hour, g_settings.active_end_hour);
+}
+
+bool settings_upload_active(void)
+{
+    /*  Clock not set yet: connecting is the only way to set it  */
+    return hour_in_window(g_settings.upload_start_hour, g_settings.upload_end_hour);
 }

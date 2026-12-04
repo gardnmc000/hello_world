@@ -31,7 +31,9 @@ typedef struct {
     uint32_t pre_roll_ms;               /*  Audio before the trigger, included in clip_length_s  */
     uint32_t active_start_hour;         /*  Recording window, GMT: from this hour...  */
     uint32_t active_end_hour;           /*  ...up to (not including) this one; may wrap past midnight  */
-    uint32_t reporting_interval_s;      /*  Time between reporting checks  */
+    uint32_t reporting_interval_s;      /*  Time between reporting checks, inside the upload window  */
+    uint32_t upload_start_hour;         /*  Upload window, GMT: from this hour...  */
+    uint32_t upload_end_hour;           /*  ...up to (not including) this one; may wrap past midnight  */
     uint32_t fw_check_interval_h;       /*  Connect for a firmware check at least this often  */
     uint32_t ota_min_battery_mv;        /*  No firmware download or install below this  */
     uint32_t low_battery_mv;            /*  Below this the unit stops and deep sleeps...  */
@@ -65,5 +67,9 @@ uint32_t settings_crc32(const void *data, size_t length);
 
 /*  True inside the recording window. Always true while the clock is not set.  */
 bool settings_recording_active(void);
+
+/*  True inside the upload window, when the unit may connect to send clips and reports.
+ *  Always true while the clock is not set, so a unit with no time can still fetch it.  */
+bool settings_upload_active(void);
 
 #endif /* MAIN_BW_SETTINGS_H_ */
