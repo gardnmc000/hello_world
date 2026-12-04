@@ -1,0 +1,4 @@
+# Files that run on, or are sent to, the Linux server keep Unix line endings on every
+# checkout, whatever core.autocrlf says: a CR breaks shell scripts and #! lines there.
+server/** text eol=lf
+*.sh      text eol=lf
