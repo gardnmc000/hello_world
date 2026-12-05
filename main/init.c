@@ -168,8 +168,12 @@ void init_dte() {
     dte_config.uart_config.rx_io_num = MODEM_UART_RX_PIN;
     dte_config.uart_config.rts_io_num = MODEM_UART_RTS_PIN;  // Output on MCU -> level shifter ->  Input on MODEM 
     dte_config.uart_config.cts_io_num = MODEM_UART_CTS_PIN;  //  Input on MCU <-  level shifter <- Output on MODEM
-    //dte_config.uart_config.flow_control = ESP_MODEM_FLOW_CONTROL_HW; UART_HW_FLOWCTRL_CTS_RTS
-    dte_config.uart_config.flow_control = UART_HW_FLOWCTRL_CTS_RTS;
+    /*  Opened without flow control. This was UART_HW_FLOWCTRL_CTS_RTS (3), an ESP-IDF value
+     *  that esp_modem does not recognise (it wants ESP_MODEM_FLOW_CONTROL_HW, 2), so up to
+     *  1.9.2 flow control was in fact off and RTS/CTS not connected to the UART. From 1.9.3
+     *  the modem_flow_control setting turns it on for a session, at both ends, once the
+     *  modem answers (mgnetwork.c).                                                        */
+    dte_config.uart_config.flow_control = ESP_MODEM_FLOW_CONTROL_NONE;
     dte_config.uart_config.event_queue_size = 30;
     dte_config.task_stack_size = 8192; 
     dte_config.uart_config.rx_buffer_size = 4096; 

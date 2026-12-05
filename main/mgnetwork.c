@@ -490,6 +490,7 @@ void pulse_modem_reset(void) {
  *  rate each time the driver is created; the rate is changed only through these.  */
 static const int s_baud_rates[] = BW_MODEM_BAUD_RATES;
 static int s_uart_baud = BW_MODEM_BASE_BAUD;
+static bool s_flow_on = false;               /*  RTS/CTS on at both ends this session (1.9.3)  */
 
 static void set_uart_baud(int baud)
 {
@@ -510,9 +511,9 @@ void modem_link_diag(const char *when)
     size_t rx_waiting = 0;
     uart_get_buffered_data_len(MODEM_UART_PORT, &rx_waiting);
     bool tx_drained = uart_wait_tx_done(MODEM_UART_PORT, pdMS_TO_TICKS(50)) == ESP_OK;
-    ESP_LOGW(MGNW_TAG, "Serial link %s: %d baud, CTS pin %d reads %d (0 = clear to send), "
+    ESP_LOGW(MGNW_TAG, "Serial link %s: %d baud, flow control %s, CTS pin %d reads %d (0 = clear to send), "
              "ESP32 send %s, %u bytes received and not yet read",
-             when, s_uart_baud, MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN),
+             when, s_uart_baud, s_flow_on ? "on" : "off", MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN),
              tx_drained ? "empty" : "STUCK (data not leaving)", (unsigned) rx_waiting);
 }
 
@@ -554,6 +555,80 @@ static int wait_for_link(void)
         }
     }
     return -1;
+}
+
+/*  Hardware flow control (1.9.3), for the session, when the modem_flow_control setting
+ *  asks for it: the modem first (AT+IFC=2,2), then the ESP32's UART. Like AT+IPR, the
+ *  EG915 answers OK and applies the change later (f30f34: the first version checked
+ *  after 100 ms, read 0,0, gave up, and the modem then obeyed an RTS left at "stop"),
+ *  so AT+IFC? is asked until it reads 2,2. If it never does, both ends go back to no
+ *  flow control. The modem does not keep AT+IFC through a power-off (no AT&W is sent),
+ *  so every session starts without it.                                                */
+#define BW_MODEM_IFC_SETTLE_MS 3000
+
+/*  With flow control off, RTS is held at "clear to send" rather than left floating
+ *  (or at "stop", the UART's level when hardware control is turned off), so the modem
+ *  can always send whatever its own AT+IFC setting.                                    */
+static void set_esp32_flow(bool on)
+{
+    uart_set_pin(MODEM_UART_PORT, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE,
+                 MODEM_UART_RTS_PIN, MODEM_UART_CTS_PIN);
+    if (on) {
+        uart_set_hw_flow_ctrl(MODEM_UART_PORT, UART_HW_FLOWCTRL_CTS_RTS,
+                              UART_HW_FIFO_LEN(MODEM_UART_PORT) - 8);
+    } else {
+        uart_set_hw_flow_ctrl(MODEM_UART_PORT, UART_HW_FLOWCTRL_DISABLE, 0);
+        uart_set_rts(MODEM_UART_PORT, 1);       /*  1 = RTS low = clear to send  */
+    }
+}
+
+bool modem_flow_on(void)
+{
+    return s_flow_on;
+}
+
+/*  Asks AT+IFC? until the reply contains want, for up to BW_MODEM_IFC_SETTLE_MS.
+ *  Milliseconds taken, or -1; the last reply is left in reply.                    */
+static int wait_for_ifc(const char *want, char *reply, size_t size)
+{
+    int64_t start = esp_timer_get_time();
+    while (esp_timer_get_time() - start < (int64_t) BW_MODEM_IFC_SETTLE_MS * 1000) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        reply[0] = '\0';
+        if (modem_at("AT+IFC?", reply, size, 500) == ESP_OK && strstr(reply, want) != NULL) {
+            return (int) ((esp_timer_get_time() - start) / 1000);
+        }
+    }
+    return -1;
+}
+
+static void set_flow_control(bool want)
+{
+    if (!want) {
+        return;                         /*  As every session starts: off at both ends  */
+    }
+    esp_err_t err = modem_at("AT+IFC=2,2", NULL, 0, 2000);
+    if (err != ESP_OK) {
+        ESP_LOGW(MGNW_TAG, "Modem refused AT+IFC=2,2 (%s); no flow control this session", esp_err_to_name(err));
+        return;
+    }
+    set_esp32_flow(true);
+    char reply[64] = {0};
+    int settle_ms = wait_for_ifc("2,2", reply, sizeof(reply));
+    if (settle_ms >= 0) {
+        s_flow_on = true;
+        ESP_LOGI(MGNW_TAG, "Hardware flow control on (RTS/CTS); modem confirmed after %d ms, CTS pin %d reads %d",
+                 settle_ms, MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN));
+        return;
+    }
+    ESP_LOGW(MGNW_TAG, "Flow control not confirmed (last reply \"%s\", CTS pin %d reads %d); turning it off",
+             reply, MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN));
+    set_esp32_flow(false);
+    modem_at("AT+IFC=0,0", NULL, 0, 1000);     /*  The modem still hears us if only its sending is held  */
+    if (wait_for_ifc("0,0", reply, sizeof(reply)) < 0) {
+        ESP_LOGW(MGNW_TAG, "Modem not confirming flow control off (last reply \"%s\")", reply);
+    }
+    s_flow_on = false;
 }
 
 /*  Moves the link to the given rate: the modem first (AT+IPR, answered at the old rate),
@@ -617,7 +692,8 @@ esp_err_t ensure_modem_on(void) {
 
     /* The driver/netif must exist before esp_modem can inspect or change mode. */
     if (dce == NULL || esp_netif == NULL) {
-        s_uart_baud = BW_MODEM_BASE_BAUD;      /*  A new driver opens the UART at the base rate  */
+        s_uart_baud = BW_MODEM_BASE_BAUD;      /*  A new driver opens the UART at the base rate...  */
+        s_flow_on = false;                      /*  ...and without flow control  */
         err = initialize_modem_drivers();
         if (err != ESP_OK) {
             ESP_LOGE(MGNW_TAG, "Failed to initialize modem drivers: %s",
@@ -626,6 +702,7 @@ esp_err_t ensure_modem_on(void) {
         }
     }
 
+    set_esp32_flow(s_flow_on);                  /*  RTS held at clear to send, not floating  */
     ESP_LOGI(MGNW_TAG, "Checking modem power and operating mode... (CTS pin %d reads %d)",
              MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN));
     esp_err_t modem_error = modem_sync_any_rate() ? ESP_OK : ESP_ERR_TIMEOUT;
@@ -695,7 +772,9 @@ esp_err_t ensure_modem_on(void) {
     ESP_LOGI(MGNW_TAG, "CTS pin %d reads %d with the modem on (0 = clear to send)",
              MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN));
 
-    /*  This session's link rate, from the server's settings (the base rate unless set)  */
+    /*  This session's flow control and link rate, from the server's settings
+     *  (off and the base rate unless set). Flow control first, so the faster rate has it.  */
+    set_flow_control(g_settings.modem_flow_control != 0);
     set_link_baud((int) g_settings.modem_baud);
 
     err = configure_quectel_eg915(dce, esp_netif);

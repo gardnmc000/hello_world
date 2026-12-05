@@ -629,12 +629,13 @@ static void send_status_report(int battery_mv)
         "radio=%s\n"
         "signal_csq=%d\n"
         "serving_cell=%s\n"
-        "modem_link_baud=%d\n",
+        "modem_link_baud=%d\n"
+        "modem_flow_control_on=%d\n",
         when, &szmac_addr[6], app->version, running ? running->label : "?", ota_on_trial() ? 1 : 0,
         rolled_back, reset_reason_text(esp_reset_reason()), (long long) (xTaskGetTickCount() / configTICK_RATE_HZ),
         battery_mv, battery_load_min_mv(), (unsigned long) esp_get_free_heap_size(),
         net->operator_name, net->network_code, net->radio, net->csq, net->serving_cell,
-        modem_link_baud());
+        modem_link_baud(), modem_flow_on() ? 1 : 0);
 
     /*  The serving cell, decoded. cell_id and tac in hex as the modem gives them, and
      *  in decimal as cell databases (e.g. OpenCellID) list them.  */

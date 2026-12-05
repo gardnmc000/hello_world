@@ -55,6 +55,7 @@ static const setting_def_t s_defs[] = {
     {"low_battery_mv",       SET_U32,   F(low_battery_mv),       BW_LOW_BATTERY_MV,            3000,    3800},
     {"resume_battery_mv",    SET_U32,   F(resume_battery_mv),    BW_RESUME_BATTERY_MV,         3300,    4150},
     {"low_battery_sleep_s",  SET_U32,   F(low_battery_sleep_s),  BW_LOW_BATTERY_SLEEP_S,        300,   21600},
+    {"modem_flow_control",   SET_U32,   F(modem_flow_control),   BW_MODEM_FLOW_CONTROL,           0,       1},
     {"modem_baud",           SET_U32,   F(modem_baud),           BW_MODEM_BASE_BAUD,         115200,  921600},
 };
 #define NUM_DEFS (sizeof(s_defs) / sizeof(s_defs[0]))

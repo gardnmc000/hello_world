@@ -155,6 +155,7 @@ typedef enum    REPORTING_STATE {
  *  ever answers at another of these rates, it is found there rather than given up on.  */
 #define BW_MODEM_BASE_BAUD     115200
 #define BW_MODEM_BAUD_RATES    {115200, 230400, 460800, 921600}
+#define BW_MODEM_FLOW_CONTROL  0       /*  1.9.3: RTS/CTS off unless the server's settings turn it on  */
 
 
 /*  SD Card pins for ESP32-S3 */

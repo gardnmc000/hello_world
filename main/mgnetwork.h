@@ -59,6 +59,9 @@ const bw_network_info_t *network_info(void);
 /*  The modem serial link's rate this session (baud)  */
 int modem_link_baud(void);
 
+/*  True if RTS/CTS flow control is on at both ends this session (1.9.3)  */
+bool modem_flow_on(void);
+
 /*  Logs the serial link's state (CTS level, whether the ESP32's output is draining),
  *  after a network failure, to tell a stuck link from a stalled network  */
 void modem_link_diag(const char *when);
