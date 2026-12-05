@@ -126,6 +126,12 @@ for f in status/*; do
                          (v["radio"] == "" ? "?" : v["radio"]), v["signal"] }' "$f"
     latest=$(ls -t ~/clips/"$(basename "$f")"/reports/S*.txt 2>/dev/null | head -1)
     [ -n "$latest" ] && echo "           latest report $(basename "$latest") ($(stat -c %y "$latest" | cut -c1-16)); see: release.sh report $(basename "$f")"
+    # 1.8.1 on: the backlog the unit had when it made that report
+    [ -n "$latest" ] && awk -F= '
+        { v[$1] = $2 }
+        END { if ("pending_clips" in v)
+                  printf "           waiting on the card then: %s clips, %s KB%s\n", v["pending_clips"], v["pending_kb"],
+                         (v["pending_clips"] + 0 > 0 ? ", oldest " v["pending_oldest"] : "") }' "$latest"
 done
 EOF
 }

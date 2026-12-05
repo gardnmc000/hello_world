@@ -489,6 +489,34 @@ static const char *reset_reason_text(esp_reset_reason_t reason)
     return (unsigned) reason < sizeof(names) / sizeof(names[0]) ? names[reason] : "unknown";
 }
 
+/*  The GMT time in a clip name ("Dxxxxxx" + yydddhhmmss, ddd counted from 0 as tm_yday)
+ *  as "2026-11-07 12:41:24 GMT"; "?" if the name does not hold one.                    */
+static void clip_name_when(const char *name, char *out, size_t size)
+{
+    static const int month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int yy, yday, hh, mi, ss;
+    if (strlen(name) < 18 || sscanf(name + 7, "%2d%3d%2d%2d%2d", &yy, &yday, &hh, &mi, &ss) != 5) {
+        snprintf(out, size, "?");
+        return;
+    }
+    int year = 2000 + yy;
+    bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    int month = 0;
+    while (month < 12) {
+        int days = month_days[month] + (month == 1 && leap ? 1 : 0);
+        if (yday < days) {
+            break;
+        }
+        yday -= days;
+        month++;
+    }
+    if (month == 12) {
+        snprintf(out, size, "?");
+        return;
+    }
+    snprintf(out, size, "%04d-%02d-%02d %02d:%02d:%02d GMT", year, month + 1, yday + 1, hh, mi, ss);
+}
+
 /*  Writes a status report and uploads it like a clip, as "S<id><yydddhhmmss>.txt"
  *  (the server keeps these in ~/bin/reports), then deletes the local copy: the next
  *  connection makes a fresh one. Call while PPP is up, after the time is set.     */
@@ -576,6 +604,31 @@ static void send_status_report(int battery_mv)
     }
     if (len > 0 && len < (int) sizeof(report)) {
         len += (int) battery_guard_format(report + len, sizeof(report) - (size_t) len);
+    }
+
+    /*  The backlog, before this connection's uploads: with an upload window, whether the
+     *  unit keeps up shows here, and pending_oldest says how far behind it is            */
+    bw_pending_summary_t pending;
+    if (len > 0 && len < (int) sizeof(report)) {
+        if (summarise_pending_clips(&pending) == 0) {
+            char oldest[40], newest[40];
+            clip_name_when(pending.oldest, oldest, sizeof(oldest));
+            clip_name_when(pending.newest, newest, sizeof(newest));
+            len += snprintf(report + len, sizeof(report) - (size_t) len,
+                "\n# Clips waiting on the card (before this connection's uploads)\n"
+                "pending_clips=%lu\n"
+                "pending_wav=%lu\n"
+                "pending_kb=%llu\n"
+                "pending_oldest=%s%s%s%s\n"
+                "pending_newest=%s%s%s%s\n",
+                (unsigned long) pending.count, (unsigned long) pending.wav_count,
+                (unsigned long long) ((pending.bytes + 1023) / 1024),
+                pending.oldest, pending.count ? " (" : "", pending.count ? oldest : "", pending.count ? ")" : "",
+                pending.newest, pending.count ? " (" : "", pending.count ? newest : "", pending.count ? ")" : "");
+        } else {
+            len += snprintf(report + len, sizeof(report) - (size_t) len,
+                "\n# Clips waiting on the card\npending_clips=unknown (the card could not be read)\n");
+        }
     }
 
     if (len > 0 && len < (int) sizeof(report)) {

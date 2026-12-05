@@ -433,6 +433,64 @@ int get_next_dir_entry_excluding(char * filename, const char (*skip)[BW_CLIP_NAM
   return result;
 }
 
+/*  The time in a clip name, "yydddhhmmss" after the D and the 6-character unit id, which
+ *  sorts as text in time order (one unit, one century)                                  */
+static const char *clip_name_time(const char *name) {
+  return name + 7;
+}
+
+int summarise_pending_clips(bw_pending_summary_t *summary) {
+  if (summary == NULL) {
+    return -1;
+  }
+  memset(summary, 0, sizeof(*summary));
+  if (!lock_storage()) {
+    return -1;
+  }
+  DIR *d = opendir(SD_MOUNT_POINT);
+  if (d == NULL) {
+    ESP_LOGE(STORAGE_TAG, "Unable to open recordings directory: errno %d", errno);
+    unlock_storage();
+    return -1;
+  }
+
+  struct dirent *dir;
+  while ((dir = readdir(d)) != NULL) {
+    if (dir->d_type != DT_REG || !is_clip_file_name(dir->d_name)) {
+      continue;
+    }
+    if ((summary->count & 0x3f) == 0) {
+      esp_task_wdt_reset();         /*  A long backlog takes a while to scan  */
+    }
+    summary->count++;
+    if (strlen(dir->d_name) == BW_CLIP_NAME_LEN) {
+      summary->wav_count++;
+    }
+    char path[300];
+    struct stat st;
+    snprintf(path, sizeof(path), SD_MOUNT_POINT "/%s", dir->d_name);
+    if (stat(path, &st) == 0) {
+      summary->bytes += (uint64_t) st.st_size;
+    }
+    if (summary->oldest[0] == '\0' ||
+        strncmp(clip_name_time(dir->d_name), clip_name_time(summary->oldest), 11) < 0) {
+      strlcpy(summary->oldest, dir->d_name, sizeof(summary->oldest));
+    }
+    if (summary->newest[0] == '\0' ||
+        strncmp(clip_name_time(dir->d_name), clip_name_time(summary->newest), 11) > 0) {
+      strlcpy(summary->newest, dir->d_name, sizeof(summary->newest));
+    }
+  }
+
+  int result = 0;
+  if (closedir(d) != 0) {
+    ESP_LOGE(STORAGE_TAG, "Failed to close recordings directory: errno %d", errno);
+    result = -1;
+  }
+  unlock_storage();
+  return result;
+}
+
 /*  Scan the output directory, and identify the index number for the first file encountered with a '.bin' extensions    */
 /*  Return the index number for use by the caller                                                                       */
 int archive_clip(char * filename) {

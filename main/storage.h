@@ -33,6 +33,19 @@ int get_next_dir_entry(char * filename);
 bool is_clip_file_name(const char *name);
 int get_next_dir_entry_excluding(char * filename, const char (*skip)[BW_CLIP_NAME_MAX], int skip_count);
 
+/*  The clips waiting on the card to be uploaded, for the status report  */
+typedef struct {
+    uint32_t count;                         /*  Pending clips, WAV and FLAC  */
+    uint32_t wav_count;                     /*  ...of which WAV (from before 1.7.0, or a failed encode)  */
+    uint64_t bytes;                         /*  Their total size  */
+    char     oldest[BW_CLIP_NAME_MAX];      /*  Earliest by the time in its name; "" if none  */
+    char     newest[BW_CLIP_NAME_MAX];      /*  Latest  */
+} bw_pending_summary_t;
+
+/*  Scans the card's pending clips (as get_next_dir_entry finds them). 0, or -1 if the
+ *  directory cannot be read.                                                          */
+int summarise_pending_clips(bw_pending_summary_t *summary);
+
 /*  Scan the output directory, and identify the index number for the first file encountered with a '.bin' extensions    */
 /*  Return the index number for use by the caller                                                                       */
 int archive_clip(char * filename);
