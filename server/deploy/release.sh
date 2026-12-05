@@ -25,11 +25,15 @@
 #       Removes the image; every unit is then told there is nothing new.
 #
 #   server/deploy/release.sh config [-y]
-#       Unit settings live in one file, server/config.cfg: edit it, then run this.
+#       Unit settings live in server/config.cfg: edit it, then run this.
 #       It checks every setting against the names and ranges in main/bw_settings.c,
 #       lists every value beside the one on the server now and, if anything differs,
 #       asks to publish. Units on 1.5.0+ fetch it at their next connection. A setting
 #       left commented out takes the firmware default.
+#       One unit can have its own: server/config-<id>.cfg lists only the settings that
+#       differ for it (e.g. a bench unit's upload hours). It is published as config.cfg
+#       with those values in place, and the server sends it to that unit instead.
+#       Delete the file and run this again to put the unit back on config.cfg.
 #
 # Unit ids are the 6 MAC hex digits in a unit's clip names, e.g. f30f1c.
 
@@ -107,6 +111,9 @@ if [ -f config.cfg ]; then
 else
     echo "Settings:   no config.cfg (units keep the settings they last received)"
 fi
+for u in config-*.cfg; do
+    [ -f "$u" ] && echo "            $u for unit $(basename "$u" .cfg | cut -c8-), CRC $(gzip -c "$u" | tail -c8 | od -An -tx4 -N4 | tr -d ' ')"
+done
 echo
 echo "Unit reports (latest HELLO from each):"
 for f in status/*; do
@@ -118,7 +125,9 @@ for f in status/*; do
                      (v["last_reset"] == "" ? "?" : v["last_reset"]),
                      (v["rolled_back"] == "" ? "" : "  rolled back " v["rolled_back"])
               if ("config_current" in v)
-                  printf "           settings %s, current: %s%s\n", v["config"], v["config_current"],
+                  printf "           settings %s%s, current: %s%s\n", v["config"],
+                         (v["config_file"] == "" || v["config_file"] == "config.cfg" ? "" : " (own file " v["config_file"] ")"),
+                         v["config_current"],
                          (v["config_refused"] + 0 > 0 ? ", " v["config_refused"] " value(s) REFUSED" : "")
               if ("network" in v)
                   printf "           network %s (%s), %s, signal %s\n",
@@ -145,6 +154,97 @@ install_devices() {
     else
         printf '%s\n' "$text" | ssh "$HOST" "cat > ~/$FW_DIR/devices.new && mv ~/$FW_DIR/devices.new ~/$FW_DIR/devices.txt"
     fi
+}
+
+# check_settings <clean-out> <live> <have_live 0|1> <settings file>...
+# Checks every setting in the files against the firmware's own table of names and
+# ranges (a later file's value replaces an earlier one's: a unit's overrides), writes
+# just the settings (no comments) to <clean-out>, which is what units receive, and
+# lists every value beside the one on the server now. Fails if any value is wrong.
+check_settings() {
+    "$PYTHON" -I - "$SETTINGS_C" "$@" <<'PY'
+import re, sys, math, glob, os
+src_path, out_path, live_path, have_live, *cfg_paths = sys.argv[1:]
+have_live = have_live == "1"
+# Numeric #defines from the firmware headers, so each setting's default expression
+# (e.g. BW_RECORD_INTERVAL / 1000) can be worked out the way the compiler does
+macros = {}
+for h in glob.glob(os.path.join(os.path.dirname(src_path), "*.h")):
+    for m in re.finditer(r'^\s*#define\s+(\w+)\s+([^\n]*?)\s*(?:/[/*].*)?$', open(h).read(), re.M):
+        macros[m.group(1)] = re.sub(r'(\d+(?:\.\d*)?)[fFuUlL]+\b', r'\1', m.group(2))
+def expand(expr, depth=0):
+    if depth > 5:
+        return "?"
+    return re.sub(r'\b[A-Z_][A-Z0-9_]*\b', lambda m: "(" + expand(macros.get(m.group(0), "?"), depth + 1) + ")", expr)
+def evaluate(expr):
+    e = expand(expr)
+    if not re.fullmatch(r'[\d.\s()+\-*/]+', e):
+        return None
+    try:
+        return float(eval(e, {"__builtins__": {}}))
+    except Exception:
+        return None
+table = {}
+for m in re.finditer(r'\{"(\w+)",\s*SET_(FLOAT|U32),\s*F\(\w+\),\s*([^,]+),\s*([-\d.]+),\s*([-\d.]+)\}', open(src_path).read()):
+    table[m.group(1)] = (m.group(2), float(m.group(4)), float(m.group(5)), evaluate(m.group(3).strip()))
+if not table:
+    sys.exit("could not read the settings table from " + src_path)
+
+def parse(path, problems, values):
+    for n, raw in enumerate(open(path, encoding="ascii", errors="replace"), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        where = f"{os.path.basename(path)} line {n}"
+        if "=" not in line:
+            problems.append(f"{where}: no '=' in '{line}'"); continue
+        key, val = (p.strip() for p in line.split("=", 1))
+        if key not in table:
+            problems.append(f"{where}: unknown setting '{key}' (known: {', '.join(table)})"); continue
+        kind, lo, hi, _ = table[key]
+        try:
+            v = float(val)
+        except ValueError:
+            problems.append(f"{where}: {key}={val} is not a number"); continue
+        if not math.isfinite(v) or v < lo or v > hi or (kind == "U32" and v != int(v)):
+            problems.append(f"{where}: {key}={val} is outside {lo:g} to {hi:g}" + (" (whole numbers)" if kind == "U32" else "")); continue
+        values.pop(key, None)       # an override takes the place of the earlier value
+        values[key] = (val, v)
+
+def windows(values, problems):
+    for a, b in (("active_start_hour", "active_end_hour"), ("upload_start_hour", "upload_end_hour")):
+        s, e = values.get(a, ("", 0))[1], values.get(b, ("", 24))[1]
+        if s == e:
+            problems.append(f"{a} and {b} are both {s:g}: that window is empty")
+
+problems, values = [], {}
+for p in cfg_paths:
+    parse(p, problems, values)
+windows(values, problems)
+for p in problems:
+    print("    " + p)
+if problems:
+    sys.exit(1)
+# A file with no settings must still reach the units (an empty file means "no
+# settings on the server", and units would keep their old ones), so it becomes a
+# comment, which units apply as "everything at its default"
+text = "".join(f"{k}={val}\n" for k, (val, _) in values.items()) or "# all firmware defaults\n"
+open(out_path, "w", newline="\n").write(text)
+live = {}
+if have_live:
+    parse(live_path, [], live)
+
+def shown(vals, k):
+    d = table[k][3]
+    return (f"{vals[k][1]:g}", "set") if k in vals else ("?" if d is None else f"{d:g}", "default")
+print(f"    {'setting':<22} {'this file':<19} {'server now' if have_live else 'server now: no settings file'}")
+for k in table:
+    v, how = shown(values, k)
+    lv, lhow = shown(live, k)
+    differs = have_live and v != lv
+    right = f"{lv:<9} {lhow:<9}" if have_live else ""
+    print(f"    {k:<22} {v:<9} {how:<9} {right}" + ("<- changes" if differs else ""))
+PY
 }
 
 # ---------------------------------------------------------------------------------
@@ -237,114 +337,69 @@ withdraw)
     ;;
 
 config)
-    [[ $# -eq 0 ]] || die "usage: release.sh config [-y]   (the settings are always in $CONFIG_FILE)"
+    [[ $# -eq 0 ]] || die "usage: release.sh config [-y]   (the settings are in server/config.cfg and server/config-<id>.cfg)"
     [[ -f "$CONFIG_FILE" ]] || die "no $CONFIG_FILE in the repository"
-    clean=$(mktemp)
-    live=$(mktemp)
-    trap 'rm -f "$clean" "$live"' EXIT
-    have_live=1
-    remote "cat ~/$FW_DIR/config.cfg 2>/dev/null" > "$live" || have_live=0
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
 
-    # Check every setting against the firmware's own table of names and ranges, write
-    # just the settings (no comments) to $clean, which is what units receive, and list
-    # every value beside the one on the server now
-    note "Checking $CONFIG_FILE against $SETTINGS_C"
-    "$PYTHON" -I - "$CONFIG_FILE" "$SETTINGS_C" "$clean" "$live" "$have_live" <<'PY' || die "fix the settings above; nothing changed"
-import re, sys, math, glob, os
-cfg_path, src_path, out_path, live_path, have_live = sys.argv[1:6]
-have_live = have_live == "1"
-# Numeric #defines from the firmware headers, so each setting's default expression
-# (e.g. BW_RECORD_INTERVAL / 1000) can be worked out the way the compiler does
-macros = {}
-for h in glob.glob(os.path.join(os.path.dirname(src_path), "*.h")):
-    for m in re.finditer(r'^\s*#define\s+(\w+)\s+([^\n]*?)\s*(?:/[/*].*)?$', open(h).read(), re.M):
-        macros[m.group(1)] = re.sub(r'(\d+(?:\.\d*)?)[fFuUlL]+\b', r'\1', m.group(2))
-def expand(expr, depth=0):
-    if depth > 5:
-        return "?"
-    return re.sub(r'\b[A-Z_][A-Z0-9_]*\b', lambda m: "(" + expand(macros.get(m.group(0), "?"), depth + 1) + ")", expr)
-def evaluate(expr):
-    e = expand(expr)
-    if not re.fullmatch(r'[\d.\s()+\-*/]+', e):
-        return None
-    try:
-        return float(eval(e, {"__builtins__": {}}))
-    except Exception:
-        return None
-table = {}
-for m in re.finditer(r'\{"(\w+)",\s*SET_(FLOAT|U32),\s*F\(\w+\),\s*([^,]+),\s*([-\d.]+),\s*([-\d.]+)\}', open(src_path).read()):
-    table[m.group(1)] = (m.group(2), float(m.group(4)), float(m.group(5)), evaluate(m.group(3).strip()))
-if not table:
-    sys.exit("could not read the settings table from " + src_path)
+    # What the server should hold: config.cfg for every unit, and config-<id>.cfg for
+    # each unit with its own file in the repository (config.cfg plus its overrides)
+    targets=(config.cfg)
+    for f in "$REPO"/server/config-*.cfg; do
+        [[ -e "$f" ]] || continue
+        id=$(basename "$f" .cfg); id=${id#config-}
+        check_ids "$id"
+        targets+=("config-$id.cfg")
+    done
+    on_server=$(remote "cd ~/$FW_DIR 2>/dev/null && ls config-*.cfg 2>/dev/null" || true)
 
-def parse(path):
-    problems, values = [], {}
-    for n, raw in enumerate(open(path, encoding="ascii", errors="replace"), 1):
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if "=" not in line:
-            problems.append(f"line {n}: no '=' in '{line}'"); continue
-        key, val = (p.strip() for p in line.split("=", 1))
-        if key not in table:
-            problems.append(f"line {n}: unknown setting '{key}' (known: {', '.join(table)})"); continue
-        kind, lo, hi, _ = table[key]
-        try:
-            v = float(val)
-        except ValueError:
-            problems.append(f"line {n}: {key}={val} is not a number"); continue
-        if not math.isfinite(v) or v < lo or v > hi or (kind == "U32" and v != int(v)):
-            problems.append(f"line {n}: {key}={val} is outside {lo:g} to {hi:g}" + (" (whole numbers)" if kind == "U32" else "")); continue
-        values[key] = (val, v)
-    s, e = values.get("active_start_hour", ("", 0))[1], values.get("active_end_hour", ("", 24))[1]
-    if s == e:
-        problems.append(f"active_start_hour and active_end_hour are both {s:g}: that window is empty")
-    s, e = values.get("upload_start_hour", ("", 0))[1], values.get("upload_end_hour", ("", 24))[1]
-    if s == e:
-        problems.append(f"upload_start_hour and upload_end_hour are both {s:g}: that window is empty")
-    return problems, values
+    changed=()
+    for t in "${targets[@]}"; do
+        if [[ "$t" == config.cfg ]]; then
+            sources=("$CONFIG_FILE"); who="every unit without its own file"
+        else
+            sources=("$CONFIG_FILE" "$REPO/server/$t"); who="unit ${t#config-}"; who=${who%.cfg}
+        fi
+        have_live=1
+        remote "cat ~/$FW_DIR/$t 2>/dev/null" > "$work/$t.live" || have_live=0
+        note "$t, for $who: checking ${sources[*]##*/} against $(basename "$SETTINGS_C")"
+        check_settings "$work/$t.clean" "$work/$t.live" "$have_live" "${sources[@]}" || die "fix the settings above; nothing changed"
+        size=$(stat -c %s "$work/$t.clean")
+        (( size <= MAX_CONFIG )) || die "$t comes to $size bytes; units accept at most $MAX_CONFIG"
+        if [[ $have_live == 1 ]] && cmp -s "$work/$t.clean" "$work/$t.live"; then
+            echo "    The server already has these settings."
+        else
+            changed+=("$t")
+            crc=$("$PYTHON" -I -c 'import sys, zlib; print("%08x" % zlib.crc32(open(sys.argv[1], "rb").read()))' "$work/$t.clean")
+            echo "    To publish: $size bytes as sent, CRC $crc"
+        fi
+        echo
+    done
 
-problems, values = parse(cfg_path)
-for p in problems:
-    print("  " + p)
-if problems:
-    sys.exit(1)
-# A file with no settings must still reach the units (an empty file means "no
-# settings on the server", and units would keep their old ones), so it becomes a
-# comment, which units apply as "everything at its default"
-text = "".join(f"{k}={val}\n" for k, (val, _) in values.items()) or "# all firmware defaults\n"
-open(out_path, "w", newline="\n").write(text)
-live = parse(live_path)[1] if have_live else {}
+    # A unit file on the server whose repository file has gone: that unit goes back to config.cfg
+    removed=()
+    for r in $on_server; do
+        [[ " ${targets[*]} " == *" $r "* ]] || removed+=("$r")
+    done
+    for r in "${removed[@]}"; do
+        echo "To remove:  $r (no server/$r in the repository; unit ${r#config-} goes back to config.cfg)"
+    done
 
-def shown(vals, k):
-    d = table[k][3]
-    return (f"{vals[k][1]:g}", "set") if k in vals else ("?" if d is None else f"{d:g}", "default")
-print()
-print(f"    {'setting':<22} {'this file':<19} {'server now' if have_live else 'server now: no settings file'}")
-changes = 0
-for k in table:
-    v, how = shown(values, k)
-    lv, lhow = shown(live, k)
-    differs = have_live and v != lv
-    changes += differs
-    right = f"{lv:<9} {lhow:<9}" if have_live else ""
-    print(f"    {k:<22} {v:<9} {how:<9} {right}" + ("<- changes" if differs else ""))
-print()
-PY
-    size=$(stat -c %s "$clean")
-    (( size <= MAX_CONFIG )) || die "the settings come to $size bytes; units accept at most $MAX_CONFIG"
-    if [[ $have_live == 1 ]] && cmp -s "$clean" "$live"; then
-        echo "The server already has these settings; nothing to publish."
+    if (( ${#changed[@]} == 0 && ${#removed[@]} == 0 )); then
+        echo "The server already has all these settings; nothing to publish."
         exit 0
     fi
-    crc=$("$PYTHON" -I -c 'import sys, zlib; print("%08x" % zlib.crc32(open(sys.argv[1], "rb").read()))' "$clean")
-    echo "Settings:   $size bytes as sent, CRC $crc"
-    echo "Applies to: every unit on firmware 1.5.0 or later, at its next connection"
+    echo "Applies to: units on firmware 1.5.0 or later, at their next connection"
     echo
     confirm "Publish these settings?"
     remote "mkdir -p ~/$FW_DIR"
-    scp -q "$clean" "$HOST:$FW_DIR/config.new"
-    remote "mv ~/$FW_DIR/config.new ~/$FW_DIR/config.cfg"
+    for t in "${changed[@]}"; do
+        scp -q "$work/$t.clean" "$HOST:$FW_DIR/$t.new"
+        remote "mv ~/$FW_DIR/$t.new ~/$FW_DIR/$t"
+    done
+    for r in "${removed[@]}"; do
+        remote "rm -f ~/$FW_DIR/$r"
+    done
     note "Published"
     show_status
     ;;

@@ -184,6 +184,7 @@ static bool upload_path(const char *name, char *out, size_t size)
  *    bird_watch.bin   the signed image on offer
  *    devices.txt      optional rollout list: only these ids are offered it
  *    config.cfg       settings for every unit (key=value), sent to FWH2 units
+ *    config-<id>.cfg  optional: that unit's settings instead (config.cfg plus its overrides)
  *    status/<id>      the latest HELLO from each unit
  * ------------------------------------------------------------------------------ */
 
@@ -349,12 +350,23 @@ static uint32_t crc32_of(const unsigned char *p, size_t n)
 	return ~crc;
 }
 
-/*  Reads config.cfg; returns its length, 0 if there is none, -1 if it is too long  */
-static long read_config(const char *dir, unsigned char *buf)
+/*  Reads the unit's settings: config-<id>.cfg if there is one (written by release.sh
+ *  config from server/config-<id>.cfg: config.cfg with that unit's overrides), else
+ *  config.cfg. Returns the length, 0 if there is neither, -1 if too long; *which
+ *  names the file used.                                                              */
+static long read_config(const char *dir, const char *id, unsigned char *buf, const char **which)
 {
+	static char unit_file[32];
 	char path[512];
-	snprintf(path, sizeof(path), "%s/config.cfg", dir);
+	snprintf(unit_file, sizeof(unit_file), "config-%s.cfg", id);
+	snprintf(path, sizeof(path), "%s/%s", dir, unit_file);
+	*which = unit_file;
 	FILE *f = fopen(path, "rb");
+	if (f == NULL) {
+		*which = "config.cfg";
+		snprintf(path, sizeof(path), "%s/config.cfg", dir);
+		f = fopen(path, "rb");
+	}
 	if (f == NULL) {
 		return 0;
 	}
@@ -447,23 +459,25 @@ static void handle_firmware(int fd, const char *ip)
 
 	/*  Settings: compare the unit's CRC with config.cfg's  */
 	unsigned char cfg[CFG_MAX_TEXT];
-	long cfg_len = fwh2 ? read_config(dir, cfg) : 0;
+	const char *cfg_file = "config.cfg";
+	long cfg_len = fwh2 ? read_config(dir, id, cfg, &cfg_file) : 0;
 	uint32_t unit_crc = fwh2 ? get_u32(hello + 64) : 0;
 	unsigned refused = fwh2 ? hello[68] : 0;
 	uint32_t file_crc = cfg_len > 0 ? crc32_of(cfg, (size_t) cfg_len) : 0;
 	bool send_cfg = cfg_len > 0 && unit_crc != file_crc;
-	char config_line[160];
+	char config_line[220];
 	if (!fwh2) {
 		snprintf(config_line, sizeof(config_line), "config=n/a (firmware before 1.5.0)\n");
 	} else {
-		snprintf(config_line, sizeof(config_line), "config=%08x\nconfig_refused=%u\nconfig_current=%s\n",
+		snprintf(config_line, sizeof(config_line), "config=%08x\nconfig_refused=%u\nconfig_current=%s\nconfig_file=%s\n",
 		         unit_crc, refused,
-		         cfg_len < 0 ? "no (config.cfg too long; not sent)" :
+		         cfg_len < 0 ? "no (settings file too long; not sent)" :
 		         cfg_len == 0 ? "no config.cfg on the server" :
-		         send_cfg ? "no (sending it now)" : "yes");
+		         send_cfg ? "no (sending it now)" : "yes",
+		         cfg_len == 0 ? "none" : cfg_file);
 	}
 	if (cfg_len < 0) {
-		printf("FW %s: config.cfg is over %d bytes; not sent\n", id, CFG_MAX_TEXT);
+		printf("FW %s: %s is over %d bytes; not sent\n", id, cfg_file, CFG_MAX_TEXT);
 	}
 	write_status(dir, id, ip, version, battery_mv, flags, rolled_back, config_line, network_line);
 
@@ -472,8 +486,8 @@ static void handle_firmware(int fd, const char *ip)
 		if (send_cfg) {
 			unsigned char head[6] = {'C', 'F', 'G', '1', (unsigned char) (cfg_len & 0xff), (unsigned char) (cfg_len >> 8)};
 			sent = send_all(fd, head, sizeof(head)) && send_all(fd, cfg, (size_t) cfg_len);
-			printf("FW %s: sent settings %08x (%ld bytes; unit had %08x, %u refused)\n",
-			       id, file_crc, cfg_len, unit_crc, refused);
+			printf("FW %s: sent settings %08x from %s (%ld bytes; unit had %08x, %u refused)\n",
+			       id, file_crc, cfg_file, cfg_len, unit_crc, refused);
 		} else {
 			sent = send_all(fd, "CFG0", 4);
 			if (refused > 0) {
@@ -554,6 +568,169 @@ static void handle_firmware(int fd, const char *ip)
 	printf("FW %s: sent %zu of %zu bytes from offset %u%s\n", id, pos - offset, size - offset, offset,
 	       pos == size ? "" : " (connection lost)");
 	free(image);
+}
+
+
+/* ------------------------------------------------------------------------------
+ *  Streamed upload (firmware 1.9.0 on). The 1 KB blocks, each answered "OK###",
+ *  left the link idle for a round trip per block; TCP already delivers in order
+ *  and complete, so the file now goes in one stream and is checked once, at the end.
+ *
+ *  unit -> server   signature (8)   19 57 55 aa c0 03 f0 2f
+ *  server -> unit   "READY"
+ *  unit -> server   name (22, or 23 for ".flac": as the older upload), size (u32)
+ *  server -> unit   "GO"  (or the connection closes: name or size refused)
+ *  unit -> server   size bytes, then the CRC-32 of those bytes (u32, as zlib)
+ *  server -> unit   "DONE" once the file is whole, matches its CRC and is in place;
+ *                   "FAIL" if not (the unit keeps the clip and sends it again)
+ *
+ *  Stored as the older upload: <name>.part, renamed when whole; an upload that falls
+ *  short or fails its CRC is kept as <name>.partial for inspection only.
+ * ------------------------------------------------------------------------------ */
+
+static const unsigned char stream_signature[8] = {0x19, 0x57, 0x55, 0xaa, 0xc0, 0x03, 0xf0, 0x2f};
+
+#define STREAM_MAX_FILE (4L * 1024 * 1024)     /*  A 10 s WAV is 882,044 bytes  */
+
+/*  CRC-32 as zlib, continued from an earlier result (start with 0)  */
+static uint32_t crc32_update(uint32_t crc, const unsigned char *p, size_t n)
+{
+	crc = ~crc;
+	while (n--) {
+		crc ^= *p++;
+		for (int bit = 0; bit < 8; bit++) {
+			crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1u));
+		}
+	}
+	return ~crc;
+}
+
+static double seconds_since(const struct timespec *t0)
+{
+	struct timespec t1;
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	return (double) (t1.tv_sec - t0->tv_sec) + (double) (t1.tv_nsec - t0->tv_nsec) / 1e9;
+}
+
+static void handle_stream_upload(int fd, const char *ip)
+{
+	if (!send_all(fd, "READY", 5)) {
+		return;
+	}
+	char name[32] = {0};
+	if (!recv_exact(fd, name, CLIP_NAME_LEN)) {
+		printf("Stream %s: no file name\n", ip);
+		return;
+	}
+	int name_len = CLIP_NAME_LEN;
+	if (memcmp(name + 18, ".fla", 4) == 0) {
+		if (!recv_exact(fd, name + CLIP_NAME_LEN, 1)) {
+			printf("Stream %s: incomplete file name\n", ip);
+			return;
+		}
+		name_len = FLAC_NAME_LEN;
+	}
+	unsigned char size_le[4];
+	if (!recv_exact(fd, size_le, 4)) {
+		printf("Stream %s: no size after %s\n", ip, name);
+		return;
+	}
+	long size = (long) get_u32(size_le);
+	if (!valid_clip_name(name, name_len) || (name[0] == 'D' && name[1] == '_')) {
+		printf("Stream %s: rejected file name: ", ip);
+		for (int i = 0; i < name_len; i++) {
+			printf(isprint((unsigned char) name[i]) ? "%c" : "\\x%02x", (unsigned char) name[i]);
+		}
+		printf("\n");
+		return;
+	}
+	if (size <= 0 || size > STREAM_MAX_FILE) {
+		printf("Stream %s: refused %s of %ld bytes\n", ip, name, size);
+		return;
+	}
+	char filename[512];
+	if (!upload_path(name, filename, sizeof(filename))) {
+		printf("No storage path for %s\n", name);
+		return;
+	}
+	char partname[540];
+	snprintf(partname, sizeof(partname), "%s.part", filename);
+	FILE *part = fopen(partname, "wb");
+	if (part == NULL) {
+		printf("Unable to create %s\n", partname);
+		return;
+	}
+	printf("Filename is %s (%ld bytes, streamed)\n", filename, size);
+	if (!send_all(fd, "GO", 2)) {
+		fclose(part);
+		unlink(partname);
+		return;
+	}
+
+	struct timespec t0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	static unsigned char buf[65536];
+	long received = 0;
+	uint32_t crc = 0;
+	bool ok = true;
+	while (received < size) {
+		size_t want = (size_t) (size - received) < sizeof(buf) ? (size_t) (size - received) : sizeof(buf);
+		ssize_t n = recv(fd, buf, want, 0);
+		if (n <= 0) {
+			printf("%s: %s after %ld of %ld bytes\n", name,
+			       n == 0 ? "connection closed" : (errno == EAGAIN || errno == EWOULDBLOCK) ? "timed out" : strerror(errno),
+			       received, size);
+			ok = false;
+			break;
+		}
+		if (fwrite(buf, 1, (size_t) n, part) != (size_t) n) {
+			printf("Write to %s failed\n", partname);
+			ok = false;
+			break;
+		}
+		crc = crc32_update(crc, buf, (size_t) n);
+		received += n;
+	}
+	double secs = seconds_since(&t0);
+
+	unsigned char crc_le[4];
+	uint32_t unit_crc = 0;
+	if (ok && recv_exact(fd, crc_le, 4)) {
+		unit_crc = get_u32(crc_le);
+		if (unit_crc != crc) {
+			printf("%s: CRC %08x does not match the unit's %08x\n", name, crc, unit_crc);
+			ok = false;
+		}
+	} else if (ok) {
+		printf("%s: no CRC after the data\n", name);
+		ok = false;
+	}
+	if (fflush(part) != 0 || fsync(fileno(part)) != 0) {
+		ok = false;
+	}
+	if (fclose(part) != 0) {
+		printf("Closing %s failed\n", partname);
+		ok = false;
+	}
+	if (ok && rename(partname, filename) != 0) {
+		perror("rename upload");
+		ok = false;
+	}
+	if (ok) {
+		char stale[560];                /*  From an earlier attempt; the clip is whole now  */
+		snprintf(stale, sizeof(stale), "%s.partial", filename);
+		unlink(stale);
+		send_all(fd, "DONE", 4);
+		printf("Received %s: %ld bytes in %.1f s (%.1f KB/s), CRC %08x\n", name, received, secs,
+		       secs > 0 ? received / 1024.0 / secs : 0.0, crc);
+	} else {
+		send_all(fd, "FAIL", 4);
+		char partial[560];
+		snprintf(partial, sizeof(partial), "%s.partial", filename);
+		if (rename(partname, partial) == 0) {
+			printf("Incomplete upload of %s: %ld of %ld bytes; kept as %s\n", name, received, size, partial);
+		}
+	}
 }
 
 
@@ -710,6 +887,11 @@ int main(void)
 			/*  The signature selects the conversation: clip upload, or firmware check  */
 			if (val == 8 && memcmp(sigbuf, fw_signature, 8) == 0) {
 				handle_firmware(new_fd, s);
+				close(new_fd);
+				exit(0);
+			}
+			if (val == 8 && memcmp(sigbuf, stream_signature, 8) == 0) {
+				handle_stream_upload(new_fd, s);
 				close(new_fd);
 				exit(0);
 			}
@@ -946,6 +1128,10 @@ int main(void)
 					}
 					if (rename(partname, filename) != 0) {
 						perror("rename upload");
+					} else {
+						char stale[560];        /*  From an earlier attempt; the clip is whole now  */
+						snprintf(stale, sizeof(stale), "%s.partial", filename);
+						unlink(stale);
 					}
 				} else {
 					char partial[560];
