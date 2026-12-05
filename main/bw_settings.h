@@ -39,6 +39,8 @@ typedef struct {
     uint32_t low_battery_mv;            /*  Below this the unit stops and deep sleeps...  */
     uint32_t resume_battery_mv;         /*  ...until the battery is back above this  */
     uint32_t low_battery_sleep_s;       /*  Time between battery checks while asleep  */
+    uint32_t modem_baud;                /*  Modem serial link rate for each session: 115200,
+                                            230400, 460800 or 921600                        */
 } bw_settings_t;
 
 /*  The settings in force. Written only by settings_apply_text(); every user reads it

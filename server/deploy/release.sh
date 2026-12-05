@@ -216,6 +216,8 @@ def windows(values, problems):
         s, e = values.get(a, ("", 0))[1], values.get(b, ("", 24))[1]
         if s == e:
             problems.append(f"{a} and {b} are both {s:g}: that window is empty")
+    if "modem_baud" in values and values["modem_baud"][1] not in (115200, 230400, 460800, 921600):
+        problems.append(f"modem_baud={values['modem_baud'][0]} is not one of 115200, 230400, 460800, 921600")
 
 problems, values = [], {}
 for p in cfg_paths:

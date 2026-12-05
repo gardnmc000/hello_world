@@ -73,7 +73,6 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_handler_register(NETIF_PPP_STATUS, ESP_EVENT_ANY_ID, &on_ppp_status, NULL));
                                                
                                                
-    //  upgrade_modem_baud_rate();
     
     vTaskDelay(pdMS_TO_TICKS(BW_INITIAL_START_WAIT));
     adc_val = read_adc_voltage_gpio8();
@@ -629,11 +628,13 @@ static void send_status_report(int battery_mv)
         "network_code=%s\n"
         "radio=%s\n"
         "signal_csq=%d\n"
-        "serving_cell=%s\n",
+        "serving_cell=%s\n"
+        "modem_link_baud=%d\n",
         when, &szmac_addr[6], app->version, running ? running->label : "?", ota_on_trial() ? 1 : 0,
         rolled_back, reset_reason_text(esp_reset_reason()), (long long) (xTaskGetTickCount() / configTICK_RATE_HZ),
         battery_mv, battery_load_min_mv(), (unsigned long) esp_get_free_heap_size(),
-        net->operator_name, net->network_code, net->radio, net->csq, net->serving_cell);
+        net->operator_name, net->network_code, net->radio, net->csq, net->serving_cell,
+        modem_link_baud());
 
     /*  The serving cell, decoded. cell_id and tac in hex as the modem gives them, and
      *  in decimal as cell databases (e.g. OpenCellID) list them.  */

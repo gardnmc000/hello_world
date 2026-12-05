@@ -27,7 +27,6 @@ esp_err_t configure_quectel_eg915(esp_modem_dce_t *dce, esp_netif_t *esp_netif);
  * Check modem power state and brings it up if necessary  
  */
 esp_err_t ensure_modem_on(void);
-esp_err_t upgrade_modem_baud_rate(void);
 esp_err_t   display_modem_state();
 
 esp_err_t wait_for_cellular_ready(void);
@@ -56,6 +55,13 @@ typedef struct {
 } bw_network_info_t;
 
 const bw_network_info_t *network_info(void);
+
+/*  The modem serial link's rate this session (baud)  */
+int modem_link_baud(void);
+
+/*  Logs the serial link's state (CTS level, whether the ESP32's output is draining),
+ *  after a network failure, to tell a stuck link from a stalled network  */
+void modem_link_diag(const char *when);
 
 
 

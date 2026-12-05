@@ -7,6 +7,10 @@
 #include "mgnetwork.h"
 #include "storage.h"
 #include "esp_err.h"
+#include "bw_settings.h"
+#include "driver/uart.h"
+#include "esp_timer.h"
+#include "driver/gpio.h"
 #include <fcntl.h>
 
 static const char *MGNW_TAG = "MG_NW";
@@ -482,13 +486,125 @@ void pulse_modem_reset(void) {
     gpio_set_level(MODEM_RESET_PIN, 0);
 }
 
+/*  The ESP32's side of the modem serial link. esp_modem opens the UART at the base
+ *  rate each time the driver is created; the rate is changed only through these.  */
+static const int s_baud_rates[] = BW_MODEM_BAUD_RATES;
+static int s_uart_baud = BW_MODEM_BASE_BAUD;
+
+static void set_uart_baud(int baud)
+{
+    if (uart_set_baudrate(MODEM_UART_PORT, (uint32_t) baud) == ESP_OK) {
+        s_uart_baud = baud;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+    uart_flush_input(MODEM_UART_PORT);
+}
+
+int modem_link_baud(void)
+{
+    return s_uart_baud;
+}
+
+void modem_link_diag(const char *when)
+{
+    size_t rx_waiting = 0;
+    uart_get_buffered_data_len(MODEM_UART_PORT, &rx_waiting);
+    bool tx_drained = uart_wait_tx_done(MODEM_UART_PORT, pdMS_TO_TICKS(50)) == ESP_OK;
+    ESP_LOGW(MGNW_TAG, "Serial link %s: %d baud, CTS pin %d reads %d (0 = clear to send), "
+             "ESP32 send %s, %u bytes received and not yet read",
+             when, s_uart_baud, MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN),
+             tx_drained ? "empty" : "STUCK (data not leaving)", (unsigned) rx_waiting);
+}
+
+/*  AT sync at the current rate, then at each other rate the modem might be using (one
+ *  left at a faster rate by a session that ended abnormally). Leaves the link at the
+ *  rate that answered, or at the base rate if none did.                             */
+static bool modem_sync_any_rate(void)
+{
+    if (esp_modem_sync(dce) == ESP_OK) {
+        return true;
+    }
+    int tried = s_uart_baud;
+    for (size_t i = 0; i < sizeof(s_baud_rates) / sizeof(s_baud_rates[0]); i++) {
+        if (s_baud_rates[i] == tried) {
+            continue;
+        }
+        set_uart_baud(s_baud_rates[i]);
+        if (esp_modem_sync(dce) == ESP_OK) {
+            ESP_LOGW(MGNW_TAG, "Modem answered at %d baud (not %d)", s_baud_rates[i], tried);
+            return true;
+        }
+    }
+    set_uart_baud(BW_MODEM_BASE_BAUD);
+    return false;
+}
+
+/*  The modem answers OK to AT+IPR at the old rate and only then changes; it takes
+ *  longer than 100 ms (seen on f30f34), and a command sent in that gap is lost. So
+ *  after each change, AT until it answers at the new rate. Milliseconds taken, or -1.  */
+#define BW_MODEM_BAUD_SETTLE_MS 3000
+static int wait_for_link(void)
+{
+    int64_t start = esp_timer_get_time();
+    while (esp_timer_get_time() - start < (int64_t) BW_MODEM_BAUD_SETTLE_MS * 1000) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        uart_flush_input(MODEM_UART_PORT);
+        if (esp_modem_sync(dce) == ESP_OK) {
+            return (int) ((esp_timer_get_time() - start) / 1000);
+        }
+    }
+    return -1;
+}
+
+/*  Moves the link to the given rate: the modem first (AT+IPR, answered at the old rate),
+ *  then the ESP32, then a check at the new rate. If the check fails, the modem is found
+ *  again at whatever rate it is on and put back to the base rate. Command mode only.  */
+static void set_link_baud(int target)
+{
+    if (target == s_uart_baud) {
+        return;
+    }
+    int before = s_uart_baud;
+    char cmd[24];
+    snprintf(cmd, sizeof(cmd), "AT+IPR=%d", target);
+    esp_err_t err = modem_at(cmd, NULL, 0, 2000);
+    if (err != ESP_OK) {
+        ESP_LOGW(MGNW_TAG, "Modem refused %s (%s); staying at %d baud", cmd, esp_err_to_name(err), before);
+        return;
+    }
+    set_uart_baud(target);
+    int settle_ms = wait_for_link();
+    char reply[64] = {0};
+    int reported = 0;
+    const char *ipr;
+    if (settle_ms >= 0 &&
+        modem_at("AT+IPR?", reply, sizeof(reply), 2000) == ESP_OK &&
+        (ipr = strstr(reply, "+IPR:")) != NULL && sscanf(ipr, "+IPR: %d", &reported) == 1 &&
+        reported == target) {
+        ESP_LOGI(MGNW_TAG, "Modem link changed from %d to %d baud (answered after %d ms)", before, target, settle_ms);
+        return;
+    }
+    ESP_LOGW(MGNW_TAG, "No confirmation at %d baud (%s, reply \"%s\"); finding the modem again", target,
+             settle_ms < 0 ? "no answer to AT" : "AT+IPR? wrong", reply);
+    if (modem_sync_any_rate() && s_uart_baud != BW_MODEM_BASE_BAUD) {
+        snprintf(cmd, sizeof(cmd), "AT+IPR=%d", BW_MODEM_BASE_BAUD);
+        if (modem_at(cmd, NULL, 0, 2000) == ESP_OK) {
+            set_uart_baud(BW_MODEM_BASE_BAUD);
+            if (wait_for_link() < 0) {
+                modem_sync_any_rate();      /*  Wherever it is, the link follows it  */
+            }
+        }
+    }
+    ESP_LOGW(MGNW_TAG, "Modem link is at %d baud for this session", s_uart_baud);
+}
+
 /*  Poll with AT until the modem answers or the boot time has passed  */
 static bool wait_for_modem_response(void) {
     const TickType_t boot_wait = pdMS_TO_TICKS(BW_MODEM_BOOT_WAIT_MS);
     TickType_t start = xTaskGetTickCount();
 
     while ((xTaskGetTickCount() - start) < boot_wait) {
-        if (esp_modem_sync(dce) == ESP_OK) {
+        if (modem_sync_any_rate()) {
             return true;
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -501,6 +617,7 @@ esp_err_t ensure_modem_on(void) {
 
     /* The driver/netif must exist before esp_modem can inspect or change mode. */
     if (dce == NULL || esp_netif == NULL) {
+        s_uart_baud = BW_MODEM_BASE_BAUD;      /*  A new driver opens the UART at the base rate  */
         err = initialize_modem_drivers();
         if (err != ESP_OK) {
             ESP_LOGE(MGNW_TAG, "Failed to initialize modem drivers: %s",
@@ -509,8 +626,9 @@ esp_err_t ensure_modem_on(void) {
         }
     }
 
-    ESP_LOGI(MGNW_TAG, "Checking modem power and operating mode...");
-    esp_err_t modem_error = esp_modem_sync(dce);
+    ESP_LOGI(MGNW_TAG, "Checking modem power and operating mode... (CTS pin %d reads %d)",
+             MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN));
+    esp_err_t modem_error = modem_sync_any_rate() ? ESP_OK : ESP_ERR_TIMEOUT;
 
 //    /* A live modem in PPP/data mode may not answer AT sync. Return it to command mode
 //       first; do not pulse PWRKEY unless this recovery and a second sync both fail. */
@@ -569,16 +687,17 @@ esp_err_t ensure_modem_on(void) {
     }
 
     ESP_LOGI(MGNW_TAG, "Modem is online and in command mode.");
-   
-//    err = upgrade_modem_baud_rate();
-//    if (err != ESP_OK) {
-//        ESP_LOGE(MGNW_TAG, "Failed to upgrade modem baud rate: %s",
-//                 esp_err_to_name(err));
-//        return err;
-//    }
-//
-//    
-    
+
+    /*  Flow-control check (1.9.2): the ESP32 obeys CTS and drives RTS, but the RTS/CTS
+     *  wiring is not proven, and the modem only uses them if AT+IFC says so. Logged
+     *  only; nothing here changes either side.                                        */
+    log_modem_status("AT+IFC?");
+    ESP_LOGI(MGNW_TAG, "CTS pin %d reads %d with the modem on (0 = clear to send)",
+             MODEM_UART_CTS_PIN, gpio_get_level(MODEM_UART_CTS_PIN));
+
+    /*  This session's link rate, from the server's settings (the base rate unless set)  */
+    set_link_baud((int) g_settings.modem_baud);
+
     err = configure_quectel_eg915(dce, esp_netif);
     if (err != ESP_OK) {
         return err;
@@ -627,6 +746,12 @@ void graceful_power_down(void) {
             ESP_LOGW(MGNW_TAG, "Could not confirm exit from PPP mode.");
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
+
+        /*  Back to the base rate, so the modem starts there next time even if it keeps
+         *  the setting, and so firmware without the rate search (a rollback) finds it  */
+        if (s_uart_baud != BW_MODEM_BASE_BAUD) {
+            set_link_baud(BW_MODEM_BASE_BAUD);
+        }
 
         /* PWRKEY is a toggle and could turn on a modem that is already off, so it is
            never used here. Reset recovers a hung modem and leaves one that is off alone. */
@@ -688,61 +813,6 @@ void check_modem_down(void) {
         ESP_LOGI(MGNW_TAG, "MODEM is already OFF");
     }
 }
-
-esp_err_t upgrade_modem_baud_rate(void)
-{
-    if (dce == NULL) {
-        ESP_LOGE(MGNW_TAG, "Cannot change baud rate: modem is not initialized");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    ESP_LOGI(MGNW_TAG, "Requesting modem baud rate %d", TARGET_BAUD_RATE);
-
-    /* Sends AT+IPR and reports whether the modem accepted the command. */
-    esp_err_t err = esp_modem_set_baud(dce, TARGET_BAUD_RATE);
-    if (err != ESP_OK) {
-        ESP_LOGE(MGNW_TAG, "Modem rejected or did not confirm baud change: %s",
-                 esp_err_to_name(err));
-        return err;
-    }
-
-    /* The modem accepted the change; now match the ESP32 UART to it. */
-    err = uart_set_baudrate(MODEM_UART_PORT, TARGET_BAUD_RATE);
-    if (err != ESP_OK) {
-        ESP_LOGE(MGNW_TAG, "Failed to set ESP32 UART baud rate: %s",
-                 esp_err_to_name(err));
-        return err;
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(100));
-
-    /* Querying the setting at the new rate also checks that communication works. */
-    char response[128] = {0};
-    err = modem_at("AT+IPR?", response, sizeof(response), 2000);
-    if (err != ESP_OK) {
-        ESP_LOGE(MGNW_TAG, "Modem did not respond at baud rate %d: %s",
-                 TARGET_BAUD_RATE, esp_err_to_name(err));
-        return err;
-    }
-
-    int reported_baud = 0;
-    char *ipr_response = strstr(response, "+IPR:");
-    if (ipr_response == NULL ||
-        sscanf(ipr_response, "+IPR: %d", &reported_baud) != 1) {
-        ESP_LOGE(MGNW_TAG, "Could not parse AT+IPR? response: %s", response);
-        return ESP_FAIL;
-    }
-
-    if (reported_baud != TARGET_BAUD_RATE) {
-        ESP_LOGE(MGNW_TAG, "Modem reports baud rate %d; expected %d",
-                 reported_baud, TARGET_BAUD_RATE);
-        return ESP_FAIL;
-    }
-
-    ESP_LOGI(MGNW_TAG, "Baud rate verified at %d", reported_baud);
-    return ESP_OK;
-}
-
 
 void cleanup_modem_queues(void) {
     ESP_LOGI(MGNW_TAG, "Cleaning up ESP32 UART and modem instances (IDF 5.3)...");

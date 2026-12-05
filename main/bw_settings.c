@@ -55,6 +55,7 @@ static const setting_def_t s_defs[] = {
     {"low_battery_mv",       SET_U32,   F(low_battery_mv),       BW_LOW_BATTERY_MV,            3000,    3800},
     {"resume_battery_mv",    SET_U32,   F(resume_battery_mv),    BW_RESUME_BATTERY_MV,         3300,    4150},
     {"low_battery_sleep_s",  SET_U32,   F(low_battery_sleep_s),  BW_LOW_BATTERY_SLEEP_S,        300,   21600},
+    {"modem_baud",           SET_U32,   F(modem_baud),           BW_MODEM_BASE_BAUD,         115200,  921600},
 };
 #define NUM_DEFS (sizeof(s_defs) / sizeof(s_defs[0]))
 /*  release.sh reads the ranges above as plain numbers, so clip_length_s keeps a literal 10  */
@@ -169,6 +170,21 @@ static int parse_text(const char *text, size_t length, bw_settings_t *s, bool lo
         s->upload_start_hour = BW_UPLOAD_START_HOUR;
         s->upload_end_hour = BW_UPLOAD_END_HOUR;
         rejected++;
+    }
+
+    /*  The modem takes only certain rates; these are the ones it is searched at  */
+    {
+        static const int rates[] = BW_MODEM_BAUD_RATES;
+        bool listed = false;
+        for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+            listed |= (s->modem_baud == (uint32_t) rates[i]);
+        }
+        if (!listed) {
+            if (log) ESP_LOGE(SET_TAG, "Refused modem_baud %u (115200, 230400, 460800 or 921600); using %u",
+                              (unsigned) s->modem_baud, (unsigned) BW_MODEM_BASE_BAUD);
+            s->modem_baud = BW_MODEM_BASE_BAUD;
+            rejected++;
+        }
     }
 
     /*  Without a gap the unit would wake, start, and fall straight back to sleep  */

@@ -191,6 +191,7 @@ int send_file(char *filename) {
 
     if (!connect_with_timeout(sock, (struct sockaddr *)&dest_addr, sizeof(dest_addr))) {
         ESP_LOGE(STORAGE_TAG, "Socket unable to connect: errno %d", errno);
+        modem_link_diag("after the failed connection");
         goto cleanup;
     }
     ESP_LOGI(STORAGE_TAG, "Connected to server using socket %d", sock);
@@ -242,6 +243,7 @@ int send_file(char *filename) {
         if (!send_buffer(sock, txbuffer, (size_t) bytes_read)) {
             ESP_LOGE(STORAGE_TAG, "Transfer of %s failed at %ld of %ld bytes: errno %d",
                      filename, offset, size, errno);
+            modem_link_diag("after the failed transfer");
             goto cleanup;
         }
         crc = crc32_update(crc, (const uint8_t *) txbuffer, (size_t) bytes_read);

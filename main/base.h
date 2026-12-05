@@ -149,8 +149,12 @@ typedef enum    REPORTING_STATE {
 #define MODEM_UART_RTS_PIN 47
 #define MODEM_UART_CTS_PIN 12
 #define MODEM_UART_PORT    UART_NUM_1
-#define TARGET_BAUD_RATE 230400 
-//#define TARGET_BAUD_RATE 115200 
+/*  Modem serial link (1.9.2 on). Each session starts at the base rate, which is what the
+ *  modem uses after power-up, then moves to the modem_baud setting (default the base, so
+ *  no change) and goes back to the base before the modem is switched off. If the modem
+ *  ever answers at another of these rates, it is found there rather than given up on.  */
+#define BW_MODEM_BASE_BAUD     115200
+#define BW_MODEM_BAUD_RATES    {115200, 230400, 460800, 921600}
 
 
 /*  SD Card pins for ESP32-S3 */
