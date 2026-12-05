@@ -71,6 +71,8 @@ int  battery_load_min_mv(void);     /*  0 if no sample has been taken  */
 //void convert_wav16(const char * filespec);
 
 
-int32_t read_pcm16_block(const char * filespec,  int offset);
+/*  Reads up to length bytes of a file on the card from offset; bytes read, 0 at the end, -1 on error  */
+int32_t read_file_chunk(const char *filespec, long offset, uint8_t *buffer, size_t length);
+#define BW_UPLOAD_CHUNK 4096    /*  Bytes read from the card and handed to TCP at a time (txbuffer's size)  */
 
 #endif /* MAIN_STORAGE_H_ */

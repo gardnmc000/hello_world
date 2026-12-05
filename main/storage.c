@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include "freertos/semphr.h"
 #include "esp_task_wdt.h"
+#include "esp_timer.h"
 
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
@@ -155,12 +156,27 @@ void close_data_socket(void) {
 
 static long clip_file_size(const char *filename);
 
+/*  CRC-32 as zlib, continued from an earlier result (start with 0); the server checks it  */
+static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n) {
+    crc = ~crc;
+    while (n--) {
+        crc ^= *p++;
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1u));
+        }
+    }
+    return ~crc;
+}
+
+/*  Uploads one file (clip or status report) as one stream (1.9.0 on):
+ *    signature, READY, name, size (u32 LE), GO, the whole file, its CRC-32, then DONE
+ *  once the server has it whole and stored. Before 1.9.0 the file went in 1 KB blocks,
+ *  each waiting for the server's "OK###", which left the link idle most of the time;
+ *  TCP already delivers the data in order and complete, so one check at the end does.  */
 int send_file(char *filename) {
-    static const uint8_t signature[8] = {0x19, 0x57, 0x55, 0xaa, 0xc0, 0x03, 0xf0, 0x0f};
+    static const uint8_t signature[8] = {0x19, 0x57, 0x55, 0xaa, 0xc0, 0x03, 0xf0, 0x2f};
     struct timeval io_timeout = {.tv_sec = 15, .tv_usec = 0};
     int result = BW_SEND_NO_SERVER;
-    int packet_number = 0;
-    int offset = 0;
 
     if (sock < 0 || filename == NULL || txbuffer == NULL || rxbuffer == NULL) {
         ESP_LOGE(STORAGE_TAG, "Invalid socket or transfer buffer");
@@ -177,13 +193,11 @@ int send_file(char *filename) {
         ESP_LOGE(STORAGE_TAG, "Socket unable to connect: errno %d", errno);
         goto cleanup;
     }
-
-    vTaskDelay(pdMS_TO_TICKS(500));
     ESP_LOGI(STORAGE_TAG, "Connected to server using socket %d", sock);
 
-    if (!send_buffer(sock, signature, sizeof(signature)) || 
+    if (!send_buffer(sock, signature, sizeof(signature)) ||
         !receive_exact(sock, rxbuffer, 5) ||
-        memcmp(rxbuffer, "READY", 5) != 0) 
+        memcmp(rxbuffer, "READY", 5) != 0)
     {
         ESP_LOGE(STORAGE_TAG, "Server did not provide READY");
         goto cleanup;
@@ -192,79 +206,74 @@ int send_file(char *filename) {
     ota_mark_valid("server sent READY");
 
     size_t filename_length = strlen(filename);
-    if (filename_length >= 64 || !send_buffer(sock, filename, filename_length)) {
-        ESP_LOGE(STORAGE_TAG, "Failed to send filename");
+    long size = clip_file_size(filename);
+    if (filename_length >= 64 || size <= 0) {
+        ESP_LOGE(STORAGE_TAG, "Cannot send %s (size %ld)", filename, size);
         goto cleanup;
     }
-    /*  A .flac name (1.7.0 on) is followed by the file size, little endian, so the server
-     *  can tell a complete upload from one that stopped short                            */
-    if (filename_length == BW_FLAC_NAME_LEN) {
-        long size = clip_file_size(filename);
-        uint8_t size_le[4];
-        if (size <= 0) {
-            ESP_LOGE(STORAGE_TAG, "Cannot read the size of %s", filename);
-            goto cleanup;
-        }
-        for (int b = 0; b < 4; b++) {
-            size_le[b] = (uint8_t) ((uint32_t) size >> (8 * b));
-        }
-        if (!send_buffer(sock, size_le, sizeof(size_le))) {
-            ESP_LOGE(STORAGE_TAG, "Failed to send the size of %s", filename);
-            goto cleanup;
-        }
+    uint8_t size_le[4];
+    for (int b = 0; b < 4; b++) {
+        size_le[b] = (uint8_t) ((uint32_t) size >> (8 * b));
     }
-    if (!receive_exact(sock, rxbuffer, 2) ||
-        memcmp(rxbuffer, "GO", 2) != 0) {
-        ESP_LOGE(STORAGE_TAG, "Server rejected filename or did not provide GO");
+    if (!send_buffer(sock, filename, filename_length) || !send_buffer(sock, size_le, sizeof(size_le))) {
+        ESP_LOGE(STORAGE_TAG, "Failed to send the name and size of %s", filename);
+        goto cleanup;
+    }
+    if (!receive_exact(sock, rxbuffer, 2) || memcmp(rxbuffer, "GO", 2) != 0) {
+        ESP_LOGE(STORAGE_TAG, "Server rejected %s or did not provide GO", filename);
         goto cleanup;
     }
 
-    ESP_LOGI(STORAGE_TAG, "Transferring file: %s", filename);
-    while (true) {
-        int32_t bytes_read = read_pcm16_block(filename, offset);
-        if (bytes_read < 0) {
-            ESP_LOGE(STORAGE_TAG, "Failed reading file %s at offset %d", filename, offset);
+    ESP_LOGI(STORAGE_TAG, "Transferring file: %s (%ld bytes)", filename, size);
+    int64_t started_us = esp_timer_get_time();
+    uint32_t crc = 0;
+    long offset = 0;
+    while (offset < size) {
+        /*  The file is reopened for each 4 KB, so the card is never held for long while
+         *  the sampler may be saving a clip                                              */
+        int32_t bytes_read = read_file_chunk(filename, offset, (uint8_t *) txbuffer, BW_UPLOAD_CHUNK);
+        if (bytes_read <= 0) {
+            ESP_LOGE(STORAGE_TAG, "Failed reading %s at offset %ld", filename, offset);
             goto cleanup;
         }
-        if (bytes_read == 0) {
-            if (packet_number == 0) {
-                ESP_LOGE(STORAGE_TAG, "File %s contains no transferable data", filename);
-                goto cleanup;
-            }
-            break;
+        if (offset + bytes_read > size) {
+            bytes_read = (int32_t) (size - offset);     /*  Grew since its size was sent  */
         }
-        /*  The server acknowledges with "OK" and 3 digits, so 999 packets of 1024 bytes
-         *  is the most it can take: a clip of about 11.6 s (clip_length_s allows up to 10)  */
-        if (packet_number >= 999 || !send_buffer(sock, txbuffer, (size_t)bytes_read)) {
-            ESP_LOGE(STORAGE_TAG, "Transfer failed or exceeded packet limit");
+        if (!send_buffer(sock, txbuffer, (size_t) bytes_read)) {
+            ESP_LOGE(STORAGE_TAG, "Transfer of %s failed at %ld of %ld bytes: errno %d",
+                     filename, offset, size, errno);
             goto cleanup;
         }
-
-        packet_number++;
-        memset(rxbuffer, 0, 6);
-        if (!receive_exact(sock, rxbuffer, 5) ||
-            rxbuffer[0] != 'O' || rxbuffer[1] != 'K') {
-            ESP_LOGE(STORAGE_TAG, "Invalid acknowledgement for packet %d", packet_number);
-            goto cleanup;
-        }
-
-        char acknowledged_packet[4] = {0};
-        memcpy(acknowledged_packet, rxbuffer + 2, 3);
-        if (atoi(acknowledged_packet) != packet_number) {
-            ESP_LOGE(STORAGE_TAG, "Packet acknowledgement mismatch: expected %d, got %s",
-                     packet_number, acknowledged_packet);
-            goto cleanup;
-        }
-
+        crc = crc32_update(crc, (const uint8_t *) txbuffer, (size_t) bytes_read);
         offset += bytes_read;
         /*  A slow link can take longer than the watchdog timeout to send one clip.  Only the
          *  reporting task is watched; the startup status report is sent before it exists.  */
         if (esp_task_wdt_status(NULL) == ESP_OK) {
             esp_task_wdt_reset();
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
     }
 
+    uint8_t crc_le[4];
+    for (int b = 0; b < 4; b++) {
+        crc_le[b] = (uint8_t) (crc >> (8 * b));
+    }
+    if (!send_buffer(sock, crc_le, sizeof(crc_le))) {
+        ESP_LOGE(STORAGE_TAG, "Failed to send the CRC of %s", filename);
+        goto cleanup;
+    }
+    /*  The server answers once the file is checked and in place  */
+    if (!receive_exact(sock, rxbuffer, 4)) {
+        ESP_LOGE(STORAGE_TAG, "No answer from the server after %s", filename);
+        goto cleanup;
+    }
+    if (memcmp(rxbuffer, "DONE", 4) != 0) {
+        ESP_LOGE(STORAGE_TAG, "Server did not store %s (answered %.4s); it will be sent again",
+                 filename, (const char *) rxbuffer);
+        goto cleanup;
+    }
+    int64_t elapsed_ms = (esp_timer_get_time() - started_us) / 1000;
+    ESP_LOGI(STORAGE_TAG, "Sent %s: %ld bytes in %lld ms (%.1f KB/s)", filename, size,
+             (long long) elapsed_ms, elapsed_ms > 0 ? (size / 1024.0) / (elapsed_ms / 1000.0) : 0.0);
     result = BW_SEND_OK;
 
 cleanup:
@@ -459,8 +468,10 @@ int summarise_pending_clips(bw_pending_summary_t *summary) {
     if (dir->d_type != DT_REG || !is_clip_file_name(dir->d_name)) {
       continue;
     }
-    if ((summary->count & 0x3f) == 0) {
-      esp_task_wdt_reset();         /*  A long backlog takes a while to scan  */
+    /*  A long backlog takes a while to scan. Only the reporting task is watched; the
+     *  startup report is made before it exists                                     */
+    if ((summary->count & 0x3f) == 0 && esp_task_wdt_status(NULL) == ESP_OK) {
+      esp_task_wdt_reset();
     }
     summary->count++;
     if (strlen(dir->d_name) == BW_CLIP_NAME_LEN) {
@@ -581,16 +592,16 @@ int delete_clip(const char * filename) {
 }
 
 /*  Read 1024 bytes from specified file at 'offset' into data array  */
-int32_t read_pcm16_block(const char* fnam, int offset) {
+int32_t read_file_chunk(const char *fnam, long offset, uint8_t *buffer, size_t length) {
 
-  if (fnam == NULL || offset < 0 || !lock_storage()) {
+  if (fnam == NULL || buffer == NULL || offset < 0 || !lock_storage()) {
     return -1;
   }
 
   int32_t bytes_read = -1;
   char filename[320];
-  int length = snprintf(filename, sizeof(filename), SD_MOUNT_POINT "/%s", fnam);
-  if (length < 0 || length >= (int)sizeof(filename)) {
+  int path_length = snprintf(filename, sizeof(filename), SD_MOUNT_POINT "/%s", fnam);
+  if (path_length < 0 || path_length >= (int)sizeof(filename)) {
     ESP_LOGE(STORAGE_TAG, "Recording path is too long");
     unlock_storage();
     return -1;
@@ -604,9 +615,9 @@ int32_t read_pcm16_block(const char* fnam, int offset) {
   }
 
   if (fseek(fin, offset, SEEK_SET) == 0) {
-    bytes_read = (int32_t)fread(txbuffer, 1, 1024, fin);
+    bytes_read = (int32_t)fread(buffer, 1, length, fin);
   } else {
-    ESP_LOGE(STORAGE_TAG, "Could not seek to position %d", offset);
+    ESP_LOGE(STORAGE_TAG, "Could not seek to position %ld", offset);
   }
   if (fclose(fin) != 0) {
     ESP_LOGE(STORAGE_TAG, "Failed to close recording file: errno %d", errno);
