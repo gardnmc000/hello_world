@@ -71,6 +71,12 @@ int  battery_load_min_mv(void);     /*  0 if no sample has been taken  */
 //void convert_wav16(const char * filespec);
 
 
+/*  Renames pending clips named with the clock not set ("00" and the time since boot,
+ *  1.9.1 on) to their real GMT time, boot_time + the time in the name, for those
+ *  from_this_boot() accepts (an earlier boot's start is not known). Returns the
+ *  number renamed, or -1 if the card could not be read.                            */
+int restamp_unclocked_clips(time_t boot_time, bool (*from_this_boot)(uint32_t uptime_s));
+
 /*  Reads up to length bytes of a file on the card from offset; bytes read, 0 at the end, -1 on error  */
 int32_t read_file_chunk(const char *filespec, long offset, uint8_t *buffer, size_t length);
 #define BW_UPLOAD_CHUNK 4096    /*  Bytes read from the card and handed to TCP at a time (txbuffer's size)  */

@@ -2,6 +2,7 @@
 #include "esp_log.h"
 #include "storage.h"
 #include "mgnetwork.h"
+#include "esp_timer.h"
 #include "mgaudio.h"
 #include "esp_task_wdt.h"
 #include "ota_update.h"
@@ -243,10 +244,34 @@ static bool send_pending_files(void)
 }
 
 
+/*  Times since boot (s) used to name clips while the clock was not set, so that once a
+ *  connection sets it those clips can be renamed with their real time. Only this boot's:
+ *  an earlier boot's start time is not known. Written by the sampler, read by the
+ *  reporting task, hence the lock.                                                    */
+#define BW_MAX_UNCLOCKED 256
+static uint32_t s_unclocked[BW_MAX_UNCLOCKED];
+static int s_unclocked_count = 0;
+static portMUX_TYPE s_unclocked_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/*  True if a clip named with this time since boot was named during this boot. The name
+ *  may have had its seconds stepped to keep it unique, so within a minute counts.   */
+static bool named_unclocked_this_boot(uint32_t uptime_s)
+{
+    bool found = false;
+    taskENTER_CRITICAL(&s_unclocked_lock);
+    for (int i = 0; i < s_unclocked_count && !found; i++) {
+        uint32_t r = s_unclocked[i];
+        found = uptime_s + 60 >= r && uptime_s <= r + 60;
+    }
+    taskEXIT_CRITICAL(&s_unclocked_lock);
+    return found;
+}
+
 static bool sync_network_time(void)
 {
     time_t network_time = get_network_time("time.nist.gov");
     if (network_time == 0) {
+        /*  Clips are named by the time since boot until a later connection sets it  */
         ESP_LOGW(MAIN_TAG, "Network time synchronization failed");
         return false;
     }
@@ -265,11 +290,48 @@ static bool sync_network_time(void)
     if (localtime_r(&network_time, &ts) == NULL) {
         /*  The clock is already set; only the log message is lost  */
         ESP_LOGW(MAIN_TAG, "System time synchronized, but could not format it");
-        return true;
+    } else {
+        strftime(buf, sizeof(buf), "%a %Y-%m-%d %H:%M:%S %Z", &ts);
+        ESP_LOGI(MAIN_TAG, "System time synchronized from network:  %s", buf);
     }
-    strftime(buf, sizeof(buf), "%a %Y-%m-%d %H:%M:%S %Z", &ts);
-    ESP_LOGI(MAIN_TAG, "System time synchronized from network:  %s", buf);
+
+    /*  Clips this boot named before the clock was set get their real time back  */
+    taskENTER_CRITICAL(&s_unclocked_lock);
+    int unclocked = s_unclocked_count;
+    taskEXIT_CRITICAL(&s_unclocked_lock);
+    if (unclocked > 0) {
+        time_t boot_time = network_time - (time_t) (esp_timer_get_time() / 1000000);
+        int renamed = restamp_unclocked_clips(boot_time, named_unclocked_this_boot);
+        if (renamed > 0) {
+            ESP_LOGI(MAIN_TAG, "%d clip(s) named before the clock was set now carry their real time", renamed);
+        }
+    }
     return true;
+}
+
+/*  The "yydddhhmmss" in clip and report names, GMT (ddd from 0, as tm_yday). With the
+ *  clock not yet set, "00" and the time since boot instead (days, hours, minutes,
+ *  seconds), so the name still has the form the server takes and the file is sent,
+ *  rather than left on the card under a name that can never be uploaded. Such clips
+ *  are renamed with their real time when a connection later sets the clock.       */
+static void name_timestamp(char *out, size_t size)
+{
+    time_t now = time(NULL);
+    struct tm t;
+    if (now >= 1700000000 && gmtime_r(&now, &t) != NULL) {
+        snprintf(out, size, "%02d%03d%02d%02d%02d", (t.tm_year - 100) % 100, t.tm_yday,
+                 t.tm_hour, t.tm_min, t.tm_sec);
+        return;
+    }
+    int64_t up = esp_timer_get_time() / 1000000;
+    snprintf(out, size, "00%03d%02d%02d%02d", (int) ((up / 86400) % 1000), (int) (up / 3600 % 24),
+             (int) (up / 60 % 60), (int) (up % 60));
+    ESP_LOGW(MAIN_TAG, "Clock not set: naming by the time since boot (%s)", out);
+    taskENTER_CRITICAL(&s_unclocked_lock);
+    if (s_unclocked_count < BW_MAX_UNCLOCKED) {
+        s_unclocked[s_unclocked_count++] = (uint32_t) up;
+    }
+    taskEXIT_CRITICAL(&s_unclocked_lock);
 }
 
 /*  Test file D_0f44_26297141832 captured during file transfer  */
@@ -499,6 +561,10 @@ static void clip_name_when(const char *name, char *out, size_t size)
         snprintf(out, size, "?");
         return;
     }
+    if (yy == 0) {      /*  Named with the clock not set: the time since a boot  */
+        snprintf(out, size, "clock not set: %d d %02d:%02d:%02d after a boot", yday, hh, mi, ss);
+        return;
+    }
     int year = 2000 + yy;
     bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     int month = 0;
@@ -532,10 +598,14 @@ static void send_status_report(int battery_mv)
     time_t now = time(NULL);
     struct tm tm_now;
     gmtime_r(&now, &tm_now);
-    char name[80], when[32];        /*  name: room for any int, checked for 22 bytes below  */
-    snprintf(name, sizeof(name), "S%s%02d%03d%02d%02d%02d.txt", &szmac_addr[6], tm_now.tm_year - 100,
-             tm_now.tm_yday, tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
-    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S GMT", &tm_now);
+    char name[80], when[48], stamp[16];     /*  name: checked for 22 bytes below  */
+    name_timestamp(stamp, sizeof(stamp));
+    snprintf(name, sizeof(name), "S%s%s.txt", &szmac_addr[6], stamp);
+    if (now >= 1700000000) {
+        strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S GMT", &tm_now);
+    } else {
+        snprintf(when, sizeof(when), "not set (name is the time since boot)");
+    }
     if (strlen(name) != BW_CLIP_NAME_LEN) {
         ESP_LOGE(MAIN_TAG, "Status report name %s is not %d bytes; not sent", name, BW_CLIP_NAME_LEN);
         return;
@@ -658,18 +728,9 @@ static void send_status_report(int battery_mv)
 
 static bool make_clip_filename(void)
 {
-    time_t capture_time = time(NULL);
-    struct tm capture_timeinfo;
-
-    if (localtime_r(&capture_time, &capture_timeinfo) == NULL) {
-        ESP_LOGE(MAIN_TAG, "Failed to convert clip capture time");
-        return false;
-    }
-
-    int length = snprintf(filespec, sizeof(filespec), "D%s%02d%03d%02d%02d%02d",
-                          &szmac_addr[6], capture_timeinfo.tm_year - 100,
-                          capture_timeinfo.tm_yday, capture_timeinfo.tm_hour,
-                          capture_timeinfo.tm_min, capture_timeinfo.tm_sec);
+    char stamp[16];
+    name_timestamp(stamp, sizeof(stamp));
+    int length = snprintf(filespec, sizeof(filespec), "D%s%s", &szmac_addr[6], stamp);
     if (length < 0 || (size_t)length >= sizeof(filespec)) {
         ESP_LOGE(MAIN_TAG, "Timestamped clip filename exceeds buffer capacity");
         return false;

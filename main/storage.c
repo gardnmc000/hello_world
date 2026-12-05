@@ -672,6 +672,64 @@ static bool make_unique_recording_name(const char *filespec, char *name, size_t 
 
 
 
+int restamp_unclocked_clips(time_t boot_time, bool (*from_this_boot)(uint32_t uptime_s))
+{
+  if (from_this_boot == NULL || boot_time < 1700000000 || !lock_storage()) {
+    return -1;
+  }
+  DIR *d = opendir(SD_MOUNT_POINT);
+  if (d == NULL) {
+    unlock_storage();
+    return -1;
+  }
+  /*  Collected first, as renaming while reading the directory could skip or repeat entries  */
+  enum { MAX_RESTAMP = 64 };
+  static char found[MAX_RESTAMP][BW_CLIP_NAME_MAX];
+  int count = 0;
+  struct dirent *dir;
+  while ((dir = readdir(d)) != NULL && count < MAX_RESTAMP) {
+    const char *n = dir->d_name;
+    if (dir->d_type == DT_REG && is_clip_file_name(n) && n[0] != 'S' && n[7] == '0' && n[8] == '0') {
+      strlcpy(found[count++], n, BW_CLIP_NAME_MAX);
+    }
+  }
+  closedir(d);
+
+  int renamed = 0;
+  for (int i = 0; i < count; i++) {
+    const char *n = found[i];
+    int ddd, hh, mm, ss;
+    if (sscanf(n + 9, "%3d%2d%2d%2d", &ddd, &hh, &mm, &ss) != 4) {
+      continue;
+    }
+    uint32_t uptime_s = (uint32_t) ddd * 86400 + hh * 3600 + mm * 60 + ss;
+    if (!from_this_boot(uptime_s)) {
+      continue;       /*  From an earlier boot: its start time is not known  */
+    }
+    time_t when = boot_time + (time_t) uptime_s;
+    struct tm t;
+    gmtime_r(&when, &t);
+    char filespec[32], unique[64];
+    snprintf(filespec, sizeof(filespec), "D%.6s%02d%03d%02d%02d%02d", n + 1, (t.tm_year - 100) % 100,
+             t.tm_yday, t.tm_hour, t.tm_min, t.tm_sec);
+    if (!make_unique_recording_name(filespec, unique, sizeof(unique))) {
+      continue;
+    }
+    const char *extension = strrchr(n, '.');
+    char from[160], to[160];
+    snprintf(from, sizeof(from), SD_MOUNT_POINT "/%s", n);
+    snprintf(to, sizeof(to), SD_MOUNT_POINT "/%s%s", unique, extension);
+    if (rename(from, to) == 0) {
+      ESP_LOGI(STORAGE_TAG, "Clock now set: %s renamed %s%s", n, unique, extension);
+      renamed++;
+    } else {
+      ESP_LOGE(STORAGE_TAG, "Could not rename %s: errno %d", n, errno);
+    }
+  }
+  unlock_storage();
+  return renamed;
+}
+
 int save_recording(const char *filespec, const void *pcm_data, size_t pcm_length)
 {
 
