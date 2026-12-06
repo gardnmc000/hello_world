@@ -34,6 +34,8 @@ typedef struct {
     uint32_t reporting_interval_s;      /*  Time between reporting checks, inside the upload window  */
     uint32_t upload_start_hour;         /*  Upload window, GMT: from this hour...  */
     uint32_t upload_end_hour;           /*  ...up to (not including) this one; may wrap past midnight  */
+    uint32_t daily_report_hour;         /*  GMT hour of the daily call outside the upload window
+                                            (report, settings, firmware; no clips); 24 = none  */
     uint32_t fw_check_interval_h;       /*  Connect for a firmware check at least this often  */
     uint32_t ota_min_battery_mv;        /*  No firmware download or install below this  */
     uint32_t low_battery_mv;            /*  Below this the unit stops and deep sleeps...  */
@@ -74,5 +76,10 @@ bool settings_recording_active(void);
 /*  True inside the upload window, when the unit may connect to send clips and reports.
  *  Always true while the clock is not set, so a unit with no time can still fetch it.  */
 bool settings_upload_active(void);
+
+/*  The day number (days since 1970, GMT) if this is the daily report hour and it is
+ *  outside the upload window, otherwise -1. -1 while the clock is not set (the upload
+ *  window then counts as open) or when daily_report_hour is 24.                      */
+long settings_daily_report_due(void);
 
 #endif /* MAIN_BW_SETTINGS_H_ */

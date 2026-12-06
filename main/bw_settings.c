@@ -50,6 +50,7 @@ static const setting_def_t s_defs[] = {
     {"reporting_interval_s", SET_U32,   F(reporting_interval_s), BW_REPORTING_INTERVAL_MS / 1000, 60,  86400},
     {"upload_start_hour",    SET_U32,   F(upload_start_hour),    BW_UPLOAD_START_HOUR,            0,      23},
     {"upload_end_hour",      SET_U32,   F(upload_end_hour),      BW_UPLOAD_END_HOUR,              1,      24},
+    {"daily_report_hour",    SET_U32,   F(daily_report_hour),    BW_DAILY_REPORT_HOUR,            0,      24},
     {"fw_check_interval_h",  SET_U32,   F(fw_check_interval_h),  BW_OTA_CHECK_INTERVAL_MS / 3600000, 1,  168},
     {"ota_min_battery_mv",   SET_U32,   F(ota_min_battery_mv),   BW_OTA_MIN_BATTERY_MV,        3300,    4000},
     {"low_battery_mv",       SET_U32,   F(low_battery_mv),       BW_LOW_BATTERY_MV,            3000,    3800},
@@ -309,4 +310,17 @@ bool settings_upload_active(void)
 {
     /*  Clock not set yet: connecting is the only way to set it  */
     return hour_in_window(g_settings.upload_start_hour, g_settings.upload_end_hour);
+}
+
+long settings_daily_report_due(void)
+{
+    time_t now = time(NULL);
+    struct tm t;
+    if (g_settings.daily_report_hour >= 24 || now < 1700000000 || gmtime_r(&now, &t) == NULL) {
+        return -1;
+    }
+    if ((uint32_t) t.tm_hour != g_settings.daily_report_hour || settings_upload_active()) {
+        return -1;
+    }
+    return (long) (now / 86400);
 }

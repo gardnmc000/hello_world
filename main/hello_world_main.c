@@ -351,6 +351,9 @@ void reporting_task(void *pvParameters)
     /*  The startup connection has just checked for firmware  */
     TickType_t last_fw_check = xTaskGetTickCount();
     bool upload_was_open = true;    /*  Logs the first change, as for the recording window  */
+    /*  Day of the last daily report made (settings_daily_report_due). The startup
+     *  connection has just reported, so if this is the daily hour it counts as today's  */
+    long daily_report_done = settings_daily_report_due();
 
     ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
 
@@ -396,26 +399,41 @@ void reporting_task(void *pvParameters)
                      upload_open ? "" : "; clips will wait on the card until it opens");
             upload_was_open = upload_open;
         }
+        /*  Except once a day, at daily_report_hour (1.9.4): a report, settings and a
+         *  firmware check, so a change from the server never waits a whole day, and a
+         *  unit is heard from in daylight. No clips: they wait for the window. Retried
+         *  each cycle within the hour until the server has been reached.               */
+        long daily_day = -1;
         if (!upload_open) {
-            continue;
+            daily_day = settings_daily_report_due();
+            if (daily_day < 0 || daily_day == daily_report_done) {
+                continue;
+            }
         }
+        const bool daily_report = (daily_day >= 0);
 
         char filename[256];
-        int pending = get_next_dir_entry(filename);
-        if (pending < 0) {
-            ESP_LOGE(MAIN_TAG, "Unable to inspect recordings directory");
-            continue;
-        }
+        int pending = 0;
         bool fw_check_due = (xTaskGetTickCount() - last_fw_check) >= fw_check_interval;
-        if (pending == 0 && !fw_check_due) {
-            ESP_LOGI(MAIN_TAG, "Hourly check: no recordings to send");
-            continue;
-        }
-
-        if (pending > 0) {
-            ESP_LOGI(MAIN_TAG, "Hourly check: pending recordings found");
+        if (daily_report) {
+            ESP_LOGI(MAIN_TAG, "Daily report (%02u:00 GMT, outside the upload window): report, settings "
+                     "and firmware check only; clips wait for the window", (unsigned) g_settings.daily_report_hour);
+            fw_check_due = true;
         } else {
-            ESP_LOGI(MAIN_TAG, "Hourly check: no recordings, but a firmware check is due");
+            pending = get_next_dir_entry(filename);
+            if (pending < 0) {
+                ESP_LOGE(MAIN_TAG, "Unable to inspect recordings directory");
+                continue;
+            }
+            if (pending == 0 && !fw_check_due) {
+                ESP_LOGI(MAIN_TAG, "Hourly check: no recordings to send");
+                continue;
+            }
+            if (pending > 0) {
+                ESP_LOGI(MAIN_TAG, "Hourly check: pending recordings found");
+            } else {
+                ESP_LOGI(MAIN_TAG, "Hourly check: no recordings, but a firmware check is due");
+            }
         }
         if (fw_check_due) {
             /*  Count the attempt, so a site with no signal does not retry every cycle  */
@@ -471,6 +489,9 @@ void reporting_task(void *pvParameters)
             check = ota_check_server(battery_mv, true);
         }
         bool update_ready = (check == OTA_CHECK_READY);
+        if (daily_report && check != OTA_CHECK_FAILED) {
+            daily_report_done = daily_day;      /*  The server was reached: done for today  */
+        }
         last_fw_check = xTaskGetTickCount();
         esp_task_wdt_reset();
         graceful_power_down();
