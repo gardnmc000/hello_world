@@ -572,7 +572,8 @@ static const char *reset_reason_text(esp_reset_reason_t reason)
 }
 
 /*  The GMT time in a clip name ("Dxxxxxx" + yydddhhmmss, ddd counted from 0 as tm_yday)
- *  as "2026-11-07 12:41:24 GMT"; "?" if the name does not hold one.                    */
+ *  as "2026-11-07 12:41:24 GMT", or "clock not set: 0 d 00:05:43 after a boot" for a name
+ *  from 1.9.1's unset clock (up to 43 characters); "?" if the name does not hold one.   */
 static void clip_name_when(const char *name, char *out, size_t size)
 {
     static const int month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -704,7 +705,7 @@ static void send_status_report(int battery_mv)
     bw_pending_summary_t pending;
     if (len > 0 && len < (int) sizeof(report)) {
         if (summarise_pending_clips(&pending) == 0) {
-            char oldest[40], newest[40];
+            char oldest[48], newest[48];    /*  Up to "clock not set: 999 d 23:59:59 after a boot" (43)  */
             clip_name_when(pending.oldest, oldest, sizeof(oldest));
             clip_name_when(pending.newest, newest, sizeof(newest));
             len += snprintf(report + len, sizeof(report) - (size_t) len,
